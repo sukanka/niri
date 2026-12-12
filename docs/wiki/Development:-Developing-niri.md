@@ -125,8 +125,9 @@ mpv --fullscreen --vo=gpu-next --target-colorspace-hint=yes \
 
 Use a matching `niri` executable on `PATH` and run the player in a session with `NIRI_SOCKET` available.
 The script requires a unique niri window with mpv's PID. It reads the input and filtered video parameters and sends a [window hint](./IPC.md#rendering-status) when the content type changes.
-Both matrices must report `dolbyvision` for the DV hint. For example, a filter that strips Dolby Vision metadata can leave an HDR10 base layer with PQ transfer.
+The script waits for playback to restart before using the new file's filtered parameters. With PQ on both sides, `video-out-params/colormatrix=dolbyvision` selects DV. A paired Profile 7 enhancement track can supply the RPU after decoding an HDR10 base layer. A filter that strips the metadata can leave PQ video with an ordinary HDR10 matrix.
 The script waits 150 ms for updated parameters and coalesces brief gaps of up to 800 ms between clips. A player that retains the last frame may retain the hint until it unloads the file.
+On exit the window disappears and niri drops its hint. To stop the script while keeping the player open, run `script-message-to niri_dovi niri-dovi-unload` in the mpv console.
 
 Check `niri msg render-status` on the player's output. Compare the fullscreen player hint, Wayland transfer function, requested signal and committed signal. The hint describes the player's reported content and cannot verify RPU or enhancement-layer processing.
 
@@ -148,6 +149,8 @@ Some 4K 240 Hz modes use two matching half-width heads. The probe verifies the p
 The driver can report bpc, chroma subsampling, FRL and DSC. A 4:4:4 readout alone leaves RGB versus YCbCr unknown. The NVKMS `vrr mode` string is independent of DRM `VRR_ENABLED`.
 On AMD, current bpc requires readable per-CRTC debugfs state. Unavailable readouts stay unknown.
 
+For LLDV, `dv_444_check` compares the 4:4:4 depth in the Dolby Vision v2 EDID block with the active link when both are available. A monitor can advertise 12 bpc while the driver reports 10 bpc. In that case `check.status` can be `ok` for DRM signalling and `dv_444_check.status` will be `mismatch`. A matching depth alone cannot establish RGB encoding, source precision or Dolby Vision compliance.
+
 #### Checking repeated transitions
 
 `resources/hdr_matrix.py` samples one 3840×2160 output. It never switches modes. Start a recording and change the mode, VRR or content during the capture.
@@ -163,6 +166,7 @@ For `--sequence all`, the order is 59.94, 119.88 and 240 Hz, each with VRR off t
 A stable step needs two consecutive consistent samples in one recording. Multiple files passed to `--evaluate` are checked in order, with no assumptions about transitions during gaps.
 `--readback` includes DRM and driver checks. For older compositors without `last_frame.mode`, this also provides independent confirmation of the output mode.
 With `--sequence`, exit code 0 means all expected steps passed, 1 indicates an unverified step, signal fallback or mismatch, and 2 indicates invalid input or a sampling failure.
+The separate DV 4:4:4 depth summary leaves the signalling exit code unchanged. Older recordings without the Dolby Vision EDID fields count as unverified for depth.
 
 ### Visual Tests
 
