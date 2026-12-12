@@ -13,6 +13,7 @@ use smithay::input::SeatHandler;
 use smithay::utils::{Logical, Physical, Point, Scale, Size, Transform};
 
 use crate::niri::State;
+use crate::render_helpers::blend::set_sdr_capture_blend;
 use crate::render_helpers::{render_and_download, RenderCtx, RenderTarget};
 
 pub struct PickColorGrab {
@@ -48,6 +49,10 @@ impl PickColorGrab {
             let pos = pos_within_output.to_physical_precise_floor(scale);
             let size = Size::<i32, Physical>::from((1, 1));
 
+            set_sdr_capture_blend(
+                renderer,
+                data.niri.output_capture_reference_luminance(&output),
+            );
             let ctx = RenderCtx {
                 renderer,
                 // This is an interactive operation so we can render without blocking out.
@@ -227,5 +232,52 @@ impl PointerGrab<State> for PickColorGrab {
 
     fn unset(&mut self, data: &mut State) {
         self.on_ungrab(data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _};
+
+    use super::*;
+    use crate::backend::OutputColorState;
+    use crate::render_helpers::blend::FrameBlendState;
+    use crate::render_helpers::create_texture;
+    use crate::tests::{gpu, Fixture};
+
+    #[test]
+    fn interactive_sdr_capture_reference() {
+        let mut f = Fixture::new();
+        if let Err(err) = f.niri_state().backend.headless().add_renderer() {
+            gpu::skip("the headless backend's renderer", &err);
+            return;
+        }
+        f.add_output(1, (160, 120));
+        let output = f.niri_output(1);
+        let mut desc = f.niri().output_description_for_blend(&output, true);
+        let state = f.niri_state();
+        let check_reference = |state: &mut State, expected: f32| {
+            let renderer = state.backend.headless().renderer().unwrap();
+            let size = Size::from((1, 1));
+            let mut texture = create_texture(renderer, size, Fourcc::Abgr8888).unwrap();
+            let mut target = renderer.bind(&mut texture).unwrap();
+            let frame = renderer
+                .render(&mut target, size, Transform::Normal)
+                .unwrap();
+            assert!(!FrameBlendState::is_hdr_frame(&frame));
+            assert_eq!(FrameBlendState::ref_lum_scale(&frame), expected / 10000.);
+            let _sync = frame.finish().unwrap();
+        };
+
+        desc.luminances = Some((0, 800, 250));
+        OutputColorState::set_committed(&output, desc);
+        state.open_screenshot_ui(false, None);
+        assert!(state.niri.screenshot_ui.close());
+        check_reference(state, 250.);
+
+        desc.luminances = Some((0, 800, 320));
+        OutputColorState::set_committed(&output, desc);
+        PickColorGrab::pick_color_at_point((80., 60.).into(), state).unwrap();
+        check_reference(state, 320.);
     }
 }

@@ -2426,6 +2426,10 @@ impl State {
         let output = selection.0.clone();
 
         crate::with_output_renderer_any!(self.backend, Some(&output), |renderer| {
+            set_sdr_capture_blend(
+                renderer,
+                self.niri.output_capture_reference_luminance(&output),
+            );
             match self.niri.screenshot_ui.capture(renderer) {
                 Ok((size, pixels)) => {
                     if let Err(err) = self.niri.save_screenshot(size, pixels, write_to_disk, path) {
@@ -7120,6 +7124,10 @@ impl Niri {
                         let size = transform.transform_size(size);
 
                         let scale = Scale::from(output.current_scale().fractional_scale());
+                        set_sdr_capture_blend(
+                            renderer,
+                            self.output_capture_reference_luminance(&output),
+                        );
                         let targets = [
                             RenderTarget::Output,
                             RenderTarget::Screencast,
