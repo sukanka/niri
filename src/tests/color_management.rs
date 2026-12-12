@@ -348,6 +348,7 @@ fn hdr_frame(f: &mut Fixture, signal: HdrSignal, target: (u16, u16, u16)) -> Fra
         description: niri.output_description_for_frame(&output, true, Some(target)),
         signal: Some(signal),
         peak_override: hdr.peak_luminance.map(|v| v.0),
+        linear_blending: false,
     }
 }
 

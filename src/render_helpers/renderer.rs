@@ -1,6 +1,7 @@
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::gles::{GlesFrame, GlesRenderer, GlesTexture};
+use smithay::backend::renderer::multigpu::MultiTexture;
 use smithay::backend::renderer::vulkan::VulkanFrame;
 use smithay::backend::renderer::{
     Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture,
@@ -9,7 +10,7 @@ use smithay::utils::{Buffer, Size};
 
 use super::blend::{ContentColor, ContentGamut, FrameBlendState, HdrPeak};
 use crate::backend::tty::{TtyFrame, TtyRenderer};
-use crate::backend::tty_renderer::TtyOffscreen;
+use crate::backend::tty_renderer::{GlesApi, TtyOffscreen, VulkanApi};
 
 /// Trait with our main renderer requirements to save on the typing.
 pub trait NiriRenderer:
@@ -154,6 +155,11 @@ pub trait HasOffscreen: Renderer {
     fn wrap_offscreen(texture: Self::Offscreen) -> TtyOffscreen;
     /// Unwraps the renderer-agnostic enum back into this renderer's texture type.
     fn unwrap_offscreen(texture: &mut TtyOffscreen) -> Option<&mut Self::Offscreen>;
+    /// Fail the frame if a required conversion cannot run. Raw linear values
+    /// must never be used as a fallback on an encoded target.
+    fn missing_color_shader() -> Self::Error;
+    /// Get a sampleable handle for a render-device intermediate.
+    fn sample_offscreen(&self, texture: &Self::Offscreen) -> Option<Self::TextureId>;
     /// Wraps the renderer's surface texture into the renderer-agnostic enum.
     fn wrap_texture(texture: Self::TextureId) -> TtyOffscreen;
 }
@@ -178,6 +184,14 @@ impl HasOffscreen for GlesRenderer {
             TtyOffscreen::Gles(texture) => Some(texture),
             _ => None,
         }
+    }
+
+    fn missing_color_shader() -> Self::Error {
+        smithay::backend::renderer::gles::GlesError::ShaderCompileError
+    }
+
+    fn sample_offscreen(&self, texture: &GlesTexture) -> Option<GlesTexture> {
+        Some(texture.clone())
     }
 
     fn wrap_texture(texture: GlesTexture) -> TtyOffscreen {
@@ -207,6 +221,28 @@ impl HasOffscreen for TtyRenderer<'_> {
         Some(texture)
     }
 
+    fn missing_color_shader() -> Self::Error {
+        smithay::backend::renderer::gles::GlesError::ShaderCompileError.into()
+    }
+
+    fn sample_offscreen(&self, texture: &TtyOffscreen) -> Option<MultiTexture> {
+        match (self, texture) {
+            (Self::Gles(renderer), TtyOffscreen::Gles(texture)) => {
+                MultiTexture::from_native_texture::<GlesApi>(
+                    &renderer.as_ref().context_id(),
+                    texture.clone(),
+                )
+            }
+            (Self::Vulkan(renderer), TtyOffscreen::Vulkan(texture)) => {
+                MultiTexture::from_native_texture::<VulkanApi>(
+                    &renderer.as_ref().context_id(),
+                    texture.clone(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     fn wrap_texture(texture: Self::TextureId) -> TtyOffscreen {
         TtyOffscreen::Multi(texture)
     }
@@ -234,85 +270,142 @@ impl HasOffscreen for smithay::backend::renderer::vulkan::VulkanRenderer {
         }
     }
 
+    fn missing_color_shader() -> Self::Error {
+        smithay::backend::renderer::vulkan::VulkanError::ShaderCompile(
+            "missing color shader".into(),
+        )
+    }
+
+    fn sample_offscreen(&self, texture: &Self::Offscreen) -> Option<Self::TextureId> {
+        Some(texture.clone())
+    }
+
     fn wrap_texture(texture: Self::TextureId) -> TtyOffscreen {
         TtyOffscreen::Vulkan(texture)
     }
 }
 
-/// The requested precision is part of the cache key even if the allocation falls back.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Encoding {
+    Sdr,
+    Pq,
+    /// Linear BT.2020 with 1.0 at 100 cd/m².
+    Linear,
+}
+
+/// Include the transfer function and tone mapping in cache keys. Both HDR encodings
+/// use the same texture format but require different sampling and blending.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FrameColor {
-    pub hdr: bool,
+    pub encoding: Encoding,
     pub ref_lum_scale: f32,
+    pub max_luminance: f32,
+}
+
+impl Default for FrameColor {
+    fn default() -> Self {
+        Self::sdr(super::blend::DEFAULT_REFERENCE_LUMINANCE)
+    }
 }
 
 impl FrameColor {
-    /// Vulkan exposes the default texture parameters before rendering. On GLES the
-    /// blend state is available only on the actual frame created by the damage tracker.
-    pub fn for_renderer(renderer: &mut impl NiriRenderer) -> Option<Self> {
-        let renderer = renderer.as_vulkan_renderer()?;
-        Some(match renderer.default_color_params() {
-            Some(params) if params.hdr_pq > 0.5 => Self {
-                hdr: true,
-                ref_lum_scale: params.ref_lum_scale,
-            },
-            _ => Self::default(),
-        })
+    pub fn sdr(reference: f64) -> Self {
+        Self {
+            encoding: Encoding::Sdr,
+            ref_lum_scale: (reference / 10000.) as f32,
+            max_luminance: reference as f32,
+        }
     }
 
-    pub fn from_frame<R: HasOffscreen>(frame: &mut R::Frame<'_, '_>) -> Self {
-        match R::native_frame(frame) {
-            NativeFrame::Gles(frame) => Self::gles(frame),
-            NativeFrame::Vulkan(frame) => Self::vulkan(frame),
+    pub fn output(blend: Option<(f64, f64)>, linear: bool) -> Self {
+        let Some((reference, peak)) = blend else {
+            return Self::default();
+        };
+        Self {
+            encoding: if linear {
+                Encoding::Linear
+            } else {
+                Encoding::Pq
+            },
+            ref_lum_scale: (reference / 10000.) as f32,
+            max_luminance: peak as f32,
+        }
+    }
+
+    pub fn hdr(self) -> bool {
+        self.encoding != Encoding::Sdr
+    }
+
+    pub fn for_renderer(renderer: &mut impl NiriRenderer) -> Self {
+        let data = if let Some(gles) = renderer.as_gles_renderer() {
+            gles.egl_context().user_data()
+        } else if let Some(vk) = renderer.as_vulkan_renderer() {
+            vk.user_data()
+        } else {
+            return Self::default();
+        };
+        data.get::<FrameBlendState>()
+            .map(FrameBlendState::color)
+            .unwrap_or_default()
+    }
+
+    /// Linear values can exceed 1.0. Retrying in UNORM would silently clip highlights.
+    pub fn with_format_fallback<T, E>(
+        self,
+        preferred: Fourcc,
+        mut create: impl FnMut(Fourcc) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if self.encoding == Encoding::Linear {
+            create(Fourcc::Abgr16161616f)
+        } else {
+            with_format_fallback(preferred, create)
         }
     }
 
     pub fn gles(frame: &GlesFrame) -> Self {
-        if frame
+        frame
             .egl_context()
             .user_data()
             .get::<FrameBlendState>()
-            .is_none()
-        {
-            return Self::default();
-        }
-        if FrameBlendState::is_hdr_frame(frame) {
-            Self {
-                hdr: true,
-                ref_lum_scale: FrameBlendState::ref_lum_scale(frame),
-            }
-        } else {
-            Self::default()
-        }
+            .map(FrameBlendState::color)
+            .unwrap_or_default()
     }
 
     pub fn vulkan(frame: &VulkanFrame) -> Self {
-        let params = FrameBlendState::vulkan_params_for_content(frame, ContentColor::default());
-        if params.hdr_pq > 0.5 {
-            Self {
-                hdr: true,
-                ref_lum_scale: params.ref_lum_scale,
-            }
-        } else {
-            Self::default()
-        }
+        frame
+            .user_data()
+            .get::<FrameBlendState>()
+            .map(FrameBlendState::color)
+            .unwrap_or_default()
     }
 
-    /// Composited pixels pass through unchanged in the same space. An element built
-    /// before the output blend was selected can still need the regular SDR encode.
+    /// A cached composite is already in its source gamut and transfer function.
     pub fn for_draw(self, target: Self) -> Option<ContentColor> {
-        if !self.hdr {
+        if self.encoding == Encoding::Sdr {
             return Some(ContentColor::default());
         }
-        (self != target).then(|| ContentColor::HdrPq {
-            gamut: ContentGamut::Bt2020,
-            peak: HdrPeak::DisplayReferred,
-            ref_lum: (self.ref_lum_scale * 10000.).round().max(1.) as u32,
+        if self == target {
+            return None;
+        }
+        let gamut = ContentGamut::Bt2020;
+        let ref_lum = (self.ref_lum_scale * 10000.).round().max(1.) as u32;
+        Some(if self.encoding == Encoding::Linear {
+            ContentColor::Linear {
+                gamut,
+                max_lum: 100,
+                ref_lum,
+            }
+        } else {
+            ContentColor::HdrPq {
+                gamut,
+                peak: HdrPeak::DisplayReferred,
+                ref_lum,
+            }
         })
     }
 
     pub fn format(self) -> Fourcc {
-        if self.hdr {
+        if self.hdr() {
             Fourcc::Abgr16161616f
         } else {
             Fourcc::Abgr8888

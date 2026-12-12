@@ -10,7 +10,7 @@ uniform vec2 niri_size;
 uniform mat3 niri_input_to_geo;
 uniform vec2 niri_geo_size;
 
-uniform sampler2D niri_tex;
+uniform highp sampler2D niri_tex;
 uniform mat3 niri_geo_to_tex;
 
 uniform float niri_progress;

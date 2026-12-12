@@ -133,6 +133,8 @@ pub(crate) struct FrameColor {
     pub description: ImageDescription,
     pub signal: Option<HdrSignal>,
     pub peak_override: Option<f64>,
+    /// Actual blend space after probing the render target, before PQ encoding.
+    pub linear_blending: bool,
 }
 
 /// The color state of the last frame successfully committed by the backend.
@@ -163,6 +165,7 @@ impl OutputColorState {
                 description,
                 signal: None,
                 peak_override: None,
+                linear_blending: false,
             },
         );
     }

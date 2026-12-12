@@ -374,7 +374,7 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
             return Ok(());
         };
 
-        let blend_uniforms = if self.color.hdr {
+        let blend_uniforms = if self.color.hdr() {
             match self.color.for_draw(FrameColor::gles(frame)) {
                 Some(color) => FrameBlendState::uniforms_for_content(frame, color),
                 None => FrameBlendState::uniforms_for_blend_space(frame),
@@ -675,7 +675,7 @@ impl ShaderRenderElement {
             name: "niri_scale",
             value: CustomUniformValue::Float(self.scale),
         });
-        let content = if self.color.hdr {
+        let content = if self.color.hdr() {
             self.color.for_draw(FrameColor::vulkan(frame))
         } else {
             Some(super::blend::ContentColor::default())

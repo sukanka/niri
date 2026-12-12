@@ -884,6 +884,8 @@ impl Texture for TtyOffscreen {
     }
 }
 
+// These textures are sampled by the render GPU. Only the final output buffer
+// should go through MultiRenderer's copy to the target device.
 impl Offscreen<TtyOffscreen> for TtyRenderer<'_> {
     fn create_buffer(
         &mut self,
@@ -891,12 +893,15 @@ impl Offscreen<TtyOffscreen> for TtyRenderer<'_> {
         size: Size<i32, BufferCoord>,
     ) -> Result<TtyOffscreen, Self::Error> {
         match self {
-            TtyRenderer::Gles(renderer) => {
-                Ok(TtyOffscreen::Gles(renderer.create_buffer(format, size)?))
-            }
-            TtyRenderer::Vulkan(renderer) => {
-                Ok(TtyOffscreen::Vulkan(renderer.create_buffer(format, size)?))
-            }
+            TtyRenderer::Gles(renderer) => Ok(TtyOffscreen::Gles(
+                renderer.as_mut().create_buffer(format, size)?,
+            )),
+            TtyRenderer::Vulkan(renderer) => Ok(TtyOffscreen::Vulkan(
+                renderer
+                    .as_mut()
+                    .create_buffer(format, size)
+                    .map_err(MultiError::<VulkanApi, VulkanApi>::Render)?,
+            )),
         }
     }
 }
@@ -907,12 +912,12 @@ impl Bind<TtyOffscreen> for TtyRenderer<'_> {
         target: &'a mut TtyOffscreen,
     ) -> Result<Self::Framebuffer<'a>, Self::Error> {
         match (self, target) {
-            (TtyRenderer::Gles(renderer), TtyOffscreen::Gles(target)) => {
-                Ok(TtyFramebuffer::Gles(renderer.bind(target)?))
-            }
-            (TtyRenderer::Vulkan(renderer), TtyOffscreen::Vulkan(target)) => {
-                Ok(TtyFramebuffer::Vulkan(renderer.bind(target)?))
-            }
+            (TtyRenderer::Gles(renderer), TtyOffscreen::Gles(target)) => Ok(TtyFramebuffer::Gles(
+                renderer.bind_on_render_device(target)?,
+            )),
+            (TtyRenderer::Vulkan(renderer), TtyOffscreen::Vulkan(target)) => Ok(
+                TtyFramebuffer::Vulkan(renderer.bind_on_render_device(target)?),
+            ),
             _ => unreachable!("mismatched TtyRenderer and TtyOffscreen variants"),
         }
     }

@@ -11,7 +11,7 @@ float hash12(vec2 p) {
 }
 
 vec3 saturate(vec3 color, float sat) {
-    const vec3 w = vec3(0.2126, 0.7152, 0.0722);
+    vec3 w = niri_linear_target > 0.5 ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
     return mix(vec3(dot(color, w)), color, sat);
 }
 

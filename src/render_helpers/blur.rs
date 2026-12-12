@@ -13,7 +13,7 @@ use smithay::backend::renderer::{ContextId, Renderer as _, Texture};
 use smithay::gpu_span_location;
 use smithay::utils::{Buffer, Size};
 
-use crate::render_helpers::renderer::{create_intermediate, with_format_fallback};
+use crate::render_helpers::renderer::{create_intermediate, Encoding, FrameColor};
 use crate::render_helpers::shaders::Shaders;
 
 #[derive(Debug)]
@@ -105,15 +105,19 @@ fn prepare_levels<T: Texture>(
     textures: &mut Vec<T>,
     source_format: &mut Option<Fourcc>,
     source: &T,
+    color: FrameColor,
     options: BlurOptions,
     unique: impl FnOnce(&mut T) -> bool,
     mut create: impl FnMut(Fourcc, Size<i32, Buffer>) -> anyhow::Result<T>,
 ) -> anyhow::Result<()> {
     let size = source.size();
     if *source_format != source.format()
-        || textures
-            .first_mut()
-            .is_some_and(|output| output.size() != size || !unique(output))
+        || textures.first_mut().is_some_and(|output| {
+            output.size() != size
+                || !unique(output)
+                || (color.encoding == Encoding::Linear
+                    && output.format() != Some(Fourcc::Abgr16161616f))
+        })
     {
         textures.clear();
     }
@@ -128,7 +132,7 @@ fn prepare_levels<T: Texture>(
         .unwrap_or(preferred);
     let levels = options.passes.clamp(1, 31) as usize + 1;
     textures.truncate(levels);
-    with_format_fallback(format, |format| {
+    color.with_format_fallback(format, |format| {
         if textures.first().is_some_and(|t| t.format() != Some(format)) {
             textures.clear();
         }
@@ -156,10 +160,11 @@ impl Blur {
         self.renderer_context_id.clone()
     }
 
-    pub fn prepare_textures(
+    pub(super) fn prepare_textures(
         &mut self,
         mut create_texture: impl FnMut(Fourcc, Size<i32, Buffer>) -> Result<GlesTexture, GlesError>,
         source: &GlesTexture,
+        color: FrameColor,
         options: BlurOptions,
     ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("Blur::prepare_textures");
@@ -168,6 +173,7 @@ impl Blur {
             &mut self.textures,
             &mut self.source_format,
             source,
+            color,
             options,
             GlesTexture::is_unique_reference,
             |format, size| create_texture(format, size).context("error creating blur texture"),
@@ -380,7 +386,7 @@ impl VulkanBlur {
         self.renderer_context_id.clone()
     }
 
-    pub fn prepare_textures(
+    pub(super) fn prepare_textures(
         &mut self,
         renderer: &mut VulkanRenderer,
         source: &VulkanTexture,
@@ -392,6 +398,7 @@ impl VulkanBlur {
             &mut self.textures,
             &mut self.source_format,
             source,
+            FrameColor::for_renderer(renderer),
             options,
             VulkanTexture::is_unique_reference,
             |format, size| {
@@ -585,6 +592,7 @@ mod tests {
                 create_intermediate(&mut renderer, format, size)
             },
             &hdr,
+            FrameColor::default(),
             options,
         )
         .unwrap();
@@ -602,12 +610,18 @@ mod tests {
             .textures
             .iter()
             .all(|t| t.format() == Some(Fourcc::Abgr8888)));
-        blur.prepare_textures(|_, _| panic!("fallback should be cached"), &hdr, options)
-            .unwrap();
+        blur.prepare_textures(
+            |_, _| panic!("fallback should be cached"),
+            &hdr,
+            FrameColor::default(),
+            options,
+        )
+        .unwrap();
         for input in [&sdr, &hdr, &sdr] {
             blur.prepare_textures(
                 |format, size| create_intermediate(&mut renderer, format, size),
                 input,
+                FrameColor::default(),
                 options,
             )
             .unwrap();
@@ -635,6 +649,7 @@ mod tests {
                 .prepare_textures(
                     |format, size| renderer.create_buffer(format, size),
                     &source,
+                    FrameColor::default(),
                     options,
                 )
                 .unwrap();
@@ -647,6 +662,7 @@ mod tests {
                 .prepare_textures(
                     |format, size| renderer.create_buffer(format, size),
                     &source,
+                    FrameColor::default(),
                     options,
                 )
                 .unwrap();
@@ -656,6 +672,7 @@ mod tests {
                     .prepare_textures(
                         |format, size| renderer.create_buffer(format, size),
                         &source,
+                        FrameColor::default(),
                         options,
                     )
                     .unwrap();

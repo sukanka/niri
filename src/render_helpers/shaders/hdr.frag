@@ -1,4 +1,4 @@
-// Blend-space transform for HDR outputs: encodes electrical sRGB content into PQ/BT.2020.
+// Blend-space transform for PQ or linear-light BT.2020 HDR composition.
 //
 // niri_hdr_pq = 1.0 enables the transform, 0.0 passes through (SDR outputs; uniforms
 // default to 0). niri_ref_lum_scale = reference luminance / 10000 (PQ peak).
@@ -16,6 +16,8 @@
 // linear values are meaningless there.
 
 uniform float niri_hdr_pq;
+uniform float niri_linear_target;
+uniform float niri_encode_pq;
 uniform float niri_ref_lum_scale;
 uniform float niri_hdr_ref_scale;
 uniform float niri_linear;
@@ -123,8 +125,16 @@ vec3 niri_tonemap_apply(vec3 lin) {
     return clamp(lin, vec3(0.0), vec3(niri_tm_out_scale));
 }
 
+// Keep FP16 values near unity at desktop white. PQ math uses 1.0 = 10,000 nits.
+vec3 niri_to_hdr(vec3 lin) {
+    return niri_linear_target > 0.5 ? lin * 100.0 : niri_pq_inv_eotf(lin);
+}
+
 // Premultiplied in, premultiplied out.
 vec4 niri_blend(vec4 color) {
+    // The composed primary plane is opaque over black. Its RGB already includes coverage.
+    if (niri_encode_pq > 0.5)
+        return vec4(niri_pq_inv_eotf(color.rgb * 0.01), 1.0);
     if (niri_hdr_to_sdr > 0.5) {
         float a = color.a;
         vec3 rgb = a > 0.0 ? color.rgb / a : color.rgb;
@@ -162,7 +172,7 @@ vec4 niri_blend(vec4 color) {
         vec3 rgb = a > 0.0 ? color.rgb / a : color.rgb;
         rgb = niri_pq_eotf(rgb) * (niri_hdr_ref_scale > 0.0 ? niri_hdr_ref_scale : 1.0);
         rgb = niri_tonemap_apply(niri_gamut * rgb);
-        rgb = niri_pq_inv_eotf(rgb);
+        rgb = niri_to_hdr(rgb);
         return vec4(rgb * a, a);
     }
 
@@ -198,7 +208,7 @@ vec4 niri_blend(vec4 color) {
             // max_lum / 10000 * output_reference / content_reference, so changing the SDR
             // reference luminance changes the absolute brightness of HDR linear content.
             rgb = niri_use_gamut > 0.5 ? niri_gamut * rgb : to_bt2020 * rgb;
-            rgb = niri_pq_inv_eotf(rgb * niri_linear_scale);
+            rgb = niri_to_hdr(rgb * niri_linear_scale);
         } else {
             // Extended-linear content on an SDR output: rendering the raw linear values
             // would blow out (any channel above 1.0 clamps to full-scale in the
@@ -218,6 +228,6 @@ vec4 niri_blend(vec4 color) {
 
     rgb = niri_use_gamut > 0.5 ? niri_gamut * rgb : to_bt2020 * rgb;
 
-    rgb = niri_pq_inv_eotf(rgb * niri_ref_lum_scale);
+    rgb = niri_to_hdr(rgb * niri_ref_lum_scale);
     return vec4(rgb * a, a);
 }

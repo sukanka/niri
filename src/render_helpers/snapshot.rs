@@ -113,7 +113,7 @@ where
     if let Some(cached) = cache.as_ref() {
         if cached.context == context
             && cached.scale == scale
-            && FrameColor::for_renderer(renderer).is_none_or(|color| color == cached.image.color)
+            && FrameColor::for_renderer(renderer) == cached.image.color
         {
             return Some((cached.image.clone(), cached.geo));
         }
@@ -286,7 +286,7 @@ mod tests {
 
     use super::*;
     use crate::layout::LayoutElementRenderSnapshot;
-    use crate::render_helpers::blend::{set_frame_blend, set_sdr_capture_blend};
+    use crate::render_helpers::blend::{set_color, set_sdr_capture_blend};
     use crate::render_helpers::solid_color::SolidColorBuffer;
     use crate::render_helpers::texture::TextureRenderElement;
     use crate::render_helpers::{render_to_vec, BakedBuffer};
@@ -333,9 +333,12 @@ mod tests {
             blocked_out_texture: OnceCell::new(),
         };
         let hdr_format = crate::render_helpers::renderer::supported_hdr_format(&mut renderer);
-        let mut render = |target, scale| {
+        let mut render = |target, scale, linear| {
             if target == RenderTarget::Output {
-                set_frame_blend(&mut renderer, Some((203., 1000.)));
+                set_color(
+                    &mut renderer,
+                    FrameColor::output(Some((203., 1000.)), linear),
+                );
             } else {
                 set_sdr_capture_blend(&mut renderer, 203.);
             }
@@ -378,15 +381,25 @@ mod tests {
             .unwrap()[0];
             (texture, image.color, red)
         };
-        let (output, color, red) = render(RenderTarget::Output, 1.);
-        assert!(color.hdr && red.abs_diff(128) <= 1);
+        let (output, color, red) = render(RenderTarget::Output, 1., false);
+        assert!(color.hdr() && red.abs_diff(128) <= 1);
         assert_eq!(output.format(), Some(hdr_format));
-        let (_, capture, sdr) = render(RenderTarget::ScreenCapture, 1.);
-        assert!(!capture.hdr && sdr > 150);
-        let (blocked, _, black) = render(RenderTarget::Screencast, 1.);
+        let linear = hdr_format == Fourcc::Abgr16161616f;
+        let (cached, encoding, sample) = render(RenderTarget::Output, 1., linear);
+        if linear {
+            assert_ne!(encoding, color);
+            assert_ne!(cached.tex_id(), output.tex_id());
+            assert!(sample.abs_diff(240) <= 2, "linear sample {sample}");
+        }
+        let (_, capture, sdr) = render(RenderTarget::ScreenCapture, 1., false);
+        assert!(!capture.hdr() && sdr > 150);
+        let (blocked, _, black) = render(RenderTarget::Screencast, 1., false);
         assert_eq!(black, 0);
         assert_eq!(blocked.format(), Some(Fourcc::Abgr8888));
-        assert_eq!(render(RenderTarget::Output, 1.).0.tex_id(), output.tex_id());
-        assert_eq!(render(RenderTarget::Output, 2.).0.width(), 2);
+        assert_eq!(
+            render(RenderTarget::Output, 1., linear).0.tex_id(),
+            cached.tex_id()
+        );
+        assert_eq!(render(RenderTarget::Output, 2., false).0.width(), 2);
     }
 }

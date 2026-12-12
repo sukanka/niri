@@ -7,6 +7,7 @@ use niri_config::CornerRadius;
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
 use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, Uniform};
 use smithay::backend::renderer::utils::{CommitCounter, OpaqueRegions};
+use smithay::backend::renderer::vulkan::VulkanRenderer;
 use smithay::backend::renderer::{Color32F, Frame as _};
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
@@ -15,9 +16,10 @@ use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blend::FrameBlendState;
 use crate::render_helpers::effect_buffer::EffectBuffer;
-use crate::render_helpers::renderer::{AsGlesFrame as _, NiriRenderer};
+use crate::render_helpers::renderer::{AsGlesFrame as _, FrameColor, NiriRenderer};
 use crate::render_helpers::shader_element::uniform_to_custom_owned;
 use crate::render_helpers::shaders::{mat3_uniform, NiriTexProgram, Shaders};
+use crate::render_helpers::texture::with_texture_color;
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::region::TransformedRegion;
 
@@ -259,7 +261,7 @@ impl Xray {
 }
 
 impl XrayElement {
-    fn compute_uniforms(&self) -> [Uniform<'static>; 7] {
+    fn compute_uniforms(&self, color: FrameColor) -> [Uniform<'static>; 7] {
         [
             Uniform::new("niri_scale", self.scale),
             Uniform::new("geo_size", <[f32; 2]>::from(self.clip_geo_size)),
@@ -267,7 +269,10 @@ impl XrayElement {
             mat3_uniform("input_to_geo", self.input_to_clip_geo),
             Uniform::new("noise", self.noise),
             Uniform::new("saturation", self.saturation),
-            Uniform::new("bg_color", self.bg_color.components()),
+            Uniform::new(
+                "bg_color",
+                color.transform_solid(self.bg_color).components(),
+            ),
         ]
     }
 }
@@ -347,26 +352,29 @@ impl RenderElement<GlesRenderer> for XrayElement {
         };
 
         let uniforms = program.is_some().then(|| {
-            let mut uniforms = self.compute_uniforms().to_vec();
-            uniforms.extend(FrameBlendState::uniforms(frame));
+            let mut uniforms = self.compute_uniforms(FrameColor::gles(frame)).to_vec();
+            uniforms.extend(FrameBlendState::uniforms_for_blend_space(frame));
             uniforms
         });
         crate::audit_texture_program!("postprocess_and_clip", if program.is_some());
 
         let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);
 
-        frame.render_texture_from_to(
-            &texture,
-            src,
-            dst,
-            damage,
-            // FIXME: opaque regions need to be filtered like damage.
-            &[],
-            Transform::Normal,
-            1.,
-            program,
-            uniforms,
-        )
+        // The effect buffer was already composited in this frame's color space.
+        with_texture_color::<GlesRenderer, _>(frame, None, |frame| {
+            frame.render_texture_from_to(
+                &texture,
+                src,
+                dst,
+                damage,
+                // FIXME: opaque regions need to be filtered like damage.
+                &[],
+                Transform::Normal,
+                1.,
+                program,
+                uniforms,
+            )
+        })
     }
 }
 
@@ -418,20 +426,17 @@ impl XrayElement {
 
         let saved = if let Some(program) = program {
             let mut uniforms: Vec<_> = self
-                .compute_uniforms()
+                .compute_uniforms(FrameColor::vulkan(vk_frame))
                 .iter()
                 .filter_map(uniform_to_custom_owned)
                 .collect();
             uniforms.extend(
-                crate::render_helpers::blend::vulkan_blend_custom_uniforms(
-                    vk_frame,
-                    crate::render_helpers::blend::ContentColor::default(),
-                )
-                .into_iter()
-                .map(|u| smithay::backend::renderer::vulkan::OwnedCustomUniform {
-                    name: u.name.to_owned(),
-                    value: u.value,
-                }),
+                crate::render_helpers::blend::vulkan_blend_space_custom_uniforms(vk_frame)
+                    .into_iter()
+                    .map(|u| smithay::backend::renderer::vulkan::OwnedCustomUniform {
+                        name: u.name.to_owned(),
+                        value: u.value,
+                    }),
             );
             let saved = vk_frame.take_tex_program_override();
             crate::audit_texture_program!("postprocess_and_clip");
@@ -442,16 +447,18 @@ impl XrayElement {
             None
         };
 
-        let res = vk_frame.render_texture_from_to(
-            &texture,
-            src,
-            dst,
-            damage,
-            // FIXME: opaque regions need to be filtered like damage.
-            &[],
-            Transform::Normal,
-            1.,
-        );
+        let res = with_texture_color::<VulkanRenderer, _>(vk_frame, None, |vk_frame| {
+            vk_frame.render_texture_from_to(
+                &texture,
+                src,
+                dst,
+                damage,
+                // FIXME: opaque regions need to be filtered like damage.
+                &[],
+                Transform::Normal,
+                1.,
+            )
+        });
 
         if let Some(saved) = saved {
             vk_frame.set_tex_program_override(saved);

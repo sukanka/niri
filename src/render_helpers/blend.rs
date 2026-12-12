@@ -1,12 +1,8 @@
 //! Per-output blend space for windowed HDR support.
 //!
-//! An output is either SDR (electrical sRGB, the default) or HDR (the framebuffer holds
-//! PQ/BT.2020 electrical values and the connector is signalled accordingly). On HDR outputs,
-//! SDR content is encoded into the blend space at draw time by the shaders' `niri_blend`
-//! stage; surfaces that already carry an HDR image description pass through numerically.
-//!
-//! Blending happens directly in PQ-encoded space. Alpha blending in an encoded space is an
-//! approximation (the same class of error as regular sRGB-space blending).
+//! The fast path blends electrical sRGB or PQ. With linear blending enabled the
+//! scene and its effects use linear BT.2020 (1.0 = 100 cd/m²) and only the final
+//! primary-plane pass encodes PQ.
 
 use std::cell::Cell;
 
@@ -14,7 +10,7 @@ use smithay::backend::drm::{Curve1DType, PostBlendEncode, ScanoutColorTransform}
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::{
-    GlesError, GlesFrame, GlesRenderer, Uniform, UniformName, UniformType, UniformValue,
+    GlesFrame, GlesRenderer, Uniform, UniformName, UniformType, UniformValue,
 };
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::backend::renderer::vulkan::{ColorBlendParams, VulkanFrame, VulkanRenderer};
@@ -27,15 +23,16 @@ use smithay::wayland::color::management::{
 };
 
 use super::colorimetry::{self, Mat3};
-use super::renderer::AsGlesFrame as _;
+use super::renderer::{Encoding, FrameColor, NiriRenderer};
 use super::shaders::Shaders;
-use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
+use super::texture::with_texture_color;
+use crate::backend::tty::TtyRenderer;
 
 /// Default SDR reference white in cd/m² (BT.2408).
 pub const DEFAULT_REFERENCE_LUMINANCE: f64 = 203.;
 
 /// Number of uniforms in a complete `niri_blend` parameter block.
-pub const BLEND_UNIFORM_COUNT: usize = 14;
+pub const BLEND_UNIFORM_COUNT: usize = 16;
 
 /// Relative headroom below which tone mapping is skipped and clipping suffices (KWin uses the
 /// same epsilon).
@@ -70,7 +67,7 @@ fn hdr_ref_scale(scale: f32, ref_lum: u32) -> f32 {
 
 /// Whether [`hdr_ref_scale`] is far enough from 1.0 to be worth applying (the shaders use the
 /// same epsilon).
-fn hdr_ref_scale_needed(scale: f32, ref_lum: u32) -> bool {
+pub(super) fn hdr_ref_scale_needed(scale: f32, ref_lum: u32) -> bool {
     let s = hdr_ref_scale(scale, ref_lum);
     s > 0. && (s - 1.).abs() > 0.00001
 }
@@ -305,31 +302,6 @@ fn mat3_to_ctm(m: Mat3) -> [f64; 12] {
     ]
 }
 
-/// The gamut uniforms for a draw: `niri_use_gamut` and the column-major `niri_gamut` matrix.
-///
-/// `enabled` distinguishes "multiply by the (possibly identity) uniform matrix" from "use the
-/// shader's built-in constants" (the frame-wide default path for plain sRGB content).
-fn gamut_uniforms(enabled: bool, matrix: Option<Mat3>) -> [Uniform<'static>; 2] {
-    let m = matrix.unwrap_or(colorimetry::IDENTITY);
-    let mut column_major = [0f32; 9];
-    for row in 0..3 {
-        for col in 0..3 {
-            // GLES2 requires transpose = false, so transpose on the CPU.
-            column_major[col * 3 + row] = m[row * 3 + col] as f32;
-        }
-    }
-    [
-        Uniform::new("niri_use_gamut", if enabled { 1.0f32 } else { 0.0 }),
-        Uniform::new(
-            "niri_gamut",
-            UniformValue::Matrix3x3 {
-                matrices: vec![column_major],
-                transpose: false,
-            },
-        ),
-    ]
-}
-
 /// The plane color transform reproducing what the blend shaders do to content of this color
 /// during composition, for direct scanout via the kernel color pipeline (drm_colorop) API.
 ///
@@ -474,94 +446,38 @@ pub fn post_blend_linear_transform(
 /// Shader uniform values persist in GL program objects across draws, so on HDR frames every
 /// draw sets the blend uniforms from this state, and on SDR frames sets them back to zero.
 #[derive(Debug, Default)]
-pub struct FrameBlendState {
-    hdr_pq: Cell<bool>,
-    ref_lum_scale: Cell<f32>,
-    /// The output's peak luminance in cd/m² (SDR frames: the reference white), for tone
-    /// mapping decisions; 0 = unknown, tone mapping disabled.
-    max_luminance: Cell<f32>,
-}
+pub struct FrameBlendState(Cell<FrameColor>);
 
 impl FrameBlendState {
     pub fn init(renderer: &mut GlesRenderer) {
-        let data = renderer.egl_context().user_data();
-        data.insert_if_missing(FrameBlendState::default);
-    }
-
-    fn get(renderer: &GlesRenderer) -> &Self {
         renderer
             .egl_context()
             .user_data()
-            .get()
-            .expect("FrameBlendState::init() must be called when creating the renderer")
+            .insert_if_missing(Self::default);
     }
 
-    /// Marks the frames rendered from now on as HDR with the given SDR reference luminance
-    /// and output peak luminance (both cd/m²), or as SDR (`None`).
-    ///
-    /// SDR frames tone map HDR content into the reference white the shaders assume for them
-    /// (the BT.2408 default, matching the scanout transforms for SDR outputs).
-    pub fn set(renderer: &mut GlesRenderer, blend: Option<(f64, f64)>) {
-        Self::get(renderer).set_values(blend);
+    pub(super) fn color(&self) -> FrameColor {
+        self.0.get()
     }
 
-    /// Sets the frame blend values on this state directly.
-    pub fn set_values(&self, blend: Option<(f64, f64)>) {
-        let state = self;
-        match blend {
-            Some((ref_lum, max_lum)) => {
-                state.hdr_pq.set(true);
-                state.ref_lum_scale.set((ref_lum / 10000.) as f32);
-                state.max_luminance.set(max_lum as f32);
-            }
-            None => {
-                state.hdr_pq.set(false);
-                state
-                    .ref_lum_scale
-                    .set((DEFAULT_REFERENCE_LUMINANCE / 10000.) as f32);
-                state.max_luminance.set(DEFAULT_REFERENCE_LUMINANCE as f32);
-            }
-        }
-    }
-
-    pub fn set_sdr_capture(renderer: &mut GlesRenderer, reference_luminance: f64) {
-        Self::get(renderer).set_sdr_capture_values(reference_luminance);
-    }
-
-    /// Sets the SDR capture values on this state directly.
-    pub fn set_sdr_capture_values(&self, reference_luminance: f64) {
-        self.hdr_pq.set(false);
-        self.ref_lum_scale
-            .set((reference_luminance / 10000.) as f32);
-        self.max_luminance.set(reference_luminance as f32);
-    }
-
-    fn values_from_frame(frame: &GlesFrame) -> (bool, f32, f32) {
-        let state: &Self = frame
-            .egl_context()
-            .user_data()
-            .get()
-            .expect("FrameBlendState::init() must be called when creating the renderer");
-        (
-            state.hdr_pq.get(),
-            state.ref_lum_scale.get(),
-            state.max_luminance.get(),
-        )
+    fn set(data: &UserDataMap, color: FrameColor) {
+        data.insert_if_missing(Self::default);
+        data.get::<Self>().unwrap().0.set(color);
     }
 
     pub fn is_hdr_frame(frame: &GlesFrame) -> bool {
-        Self::values_from_frame(frame).0
+        FrameColor::gles(frame).hdr()
     }
 
     pub fn ref_lum_scale(frame: &GlesFrame) -> f32 {
-        Self::values_from_frame(frame).1
+        FrameColor::gles(frame).ref_lum_scale
     }
 
     /// The compile-time declarations for every uniform the `niri_blend` stage (and the gamut
     /// uniforms) can set per draw.
     ///
     /// Every shader program that receives uniforms from [`Self::uniforms`],
-    /// [`Self::uniforms_for_content`], [`Self::uniforms_for_blend_space`] or `gamut_uniforms`
+    /// [`Self::uniforms_for_content`] or [`Self::uniforms_for_blend_space`]
     /// must include these in its uniform list: smithay rejects per-draw uniforms that were not
     /// declared when the program was compiled. Over-declaring is harmless (names the GLSL does
     /// not use resolve to location -1, which GL ignores), so programs declare the full set
@@ -569,6 +485,8 @@ impl FrameBlendState {
     pub fn uniform_names() -> [UniformName<'static>; BLEND_UNIFORM_COUNT] {
         [
             UniformName::new("niri_hdr_pq", UniformType::_1f),
+            UniformName::new("niri_linear_target", UniformType::_1f),
+            UniformName::new("niri_encode_pq", UniformType::_1f),
             UniformName::new("niri_ref_lum_scale", UniformType::_1f),
             UniformName::new("niri_hdr_ref_scale", UniformType::_1f),
             UniformName::new("niri_linear", UniformType::_1f),
@@ -592,22 +510,6 @@ impl FrameBlendState {
     /// The curve parameter `v` is derived like KWin's `ColorTonemapper` so that
     /// `f(input_range) = output_range` (ranges relative to the reference white); the shader
     /// applies `f(l) = l * (1 + l*v) / (1 + l)` to the ICtCp intensity.
-    fn tonemap_uniforms(
-        enabled: bool,
-        max_in: f64,
-        ref_lum: f64,
-        max_out: f64,
-    ) -> [Uniform<'static>; 4] {
-        let (tonemap, v, ref_scale, out_scale) =
-            Self::tonemap_values(enabled, max_in, ref_lum, max_out);
-        [
-            Uniform::new("niri_tonemap", tonemap),
-            Uniform::new("niri_tm_v", v),
-            Uniform::new("niri_tm_ref_scale", ref_scale),
-            Uniform::new("niri_tm_out_scale", out_scale),
-        ]
-    }
-
     fn tonemap_values(
         enabled: bool,
         max_in: f64,
@@ -630,25 +532,11 @@ impl FrameBlendState {
 
     /// The `niri_blend` uniform values for content already rendered in the frame blend space.
     pub fn uniforms_for_blend_space(frame: &GlesFrame) -> [Uniform<'static>; BLEND_UNIFORM_COUNT] {
-        let (_, scale, _) = Self::values_from_frame(frame);
-        let [use_gamut, gamut] = gamut_uniforms(false, None);
-        let [tonemap, tm_v, tm_ref_scale, tm_out_scale] = Self::tonemap_uniforms(false, 0., 0., 0.);
-        [
-            Uniform::new("niri_hdr_pq", 0.0f32),
-            Uniform::new("niri_ref_lum_scale", scale),
-            Uniform::new("niri_hdr_ref_scale", 1.0f32),
-            Uniform::new("niri_linear", 0.0f32),
-            Uniform::new("niri_linear_scale", 0.0f32),
-            Uniform::new("niri_linear_to_ref", 0.0f32),
-            Uniform::new("niri_hdr_to_sdr", 0.0f32),
-            Uniform::new("niri_pq_gamut", 0.0f32),
-            use_gamut,
-            gamut,
-            tonemap,
-            tm_v,
-            tm_ref_scale,
-            tm_out_scale,
-        ]
+        Self::uniforms_for_params(ColorBlendParams {
+            ref_lum_scale: Self::ref_lum_scale(frame),
+            linear_target: f32::from(FrameColor::gles(frame).encoding == Encoding::Linear),
+            ..Default::default()
+        })
     }
 
     /// The `niri_blend` uniform values for a draw of SDR content in this frame.
@@ -665,43 +553,41 @@ impl FrameBlendState {
         frame: &GlesFrame,
         content: ContentColor,
     ) -> [Uniform<'static>; BLEND_UNIFORM_COUNT] {
-        let (hdr_pq, scale, max_luminance) = Self::values_from_frame(frame);
-        Self::uniforms_for_content_values(hdr_pq, scale, max_luminance, content)
+        Self::uniforms_for_params(Self::params(FrameColor::gles(frame), content))
     }
 
-    /// The `niri_blend` parameter block for a draw in a Vulkan frame; the Vulkan counterpart
-    /// of [`Self::uniforms_for_content`].
     pub fn vulkan_params_for_content(
         frame: &VulkanFrame,
         content: ContentColor,
     ) -> ColorBlendParams {
-        let (hdr_pq, scale, max_luminance) = frame
-            .user_data()
-            .get::<Self>()
-            .map(|state| {
-                (
-                    state.hdr_pq.get(),
-                    state.ref_lum_scale.get(),
-                    state.max_luminance.get(),
-                )
-            })
-            .unwrap_or((
-                false,
-                (DEFAULT_REFERENCE_LUMINANCE / 10000.) as f32,
-                DEFAULT_REFERENCE_LUMINANCE as f32,
-            ));
-        Self::values_for_content(hdr_pq, scale, max_luminance, content)
+        Self::params(FrameColor::vulkan(frame), content)
     }
 
-    fn uniforms_for_content_values(
-        hdr_pq: bool,
-        scale: f32,
-        max_luminance: f32,
-        content: ContentColor,
+    pub(super) fn params(color: FrameColor, content: ContentColor) -> ColorBlendParams {
+        let mut params = Self::values_for_content(
+            color.hdr(),
+            color.ref_lum_scale,
+            color.max_luminance,
+            content,
+        );
+        if color.encoding == Encoding::Linear {
+            params.linear_target = 1.;
+            // Even a display-referred BT.2020 source must run through the PQ EOTF.
+            // The gamut matrix is identity when no primary conversion is needed.
+            if matches!(content, ContentColor::HdrPq { .. }) {
+                params.pq_gamut = 1.;
+            }
+        }
+        params
+    }
+
+    pub(super) fn uniforms_for_params(
+        values: ColorBlendParams,
     ) -> [Uniform<'static>; BLEND_UNIFORM_COUNT] {
-        let values = Self::values_for_content(hdr_pq, scale, max_luminance, content);
         [
             Uniform::new("niri_hdr_pq", values.hdr_pq),
+            Uniform::new("niri_linear_target", values.linear_target),
+            Uniform::new("niri_encode_pq", values.encode_pq),
             Uniform::new("niri_ref_lum_scale", values.ref_lum_scale),
             Uniform::new("niri_hdr_ref_scale", values.hdr_ref_scale),
             Uniform::new("niri_linear", values.linear),
@@ -823,54 +709,33 @@ impl FrameBlendState {
     }
 }
 
-/// Configures the renderer for rendering frames in the given blend space: `Some((reference
-/// luminance, output peak luminance))` = HDR (PQ/BT.2020), `None` = SDR.
-///
-/// In HDR, texture draws using the default program go through the blend-space texture shader,
-/// solid colors are encoded on the CPU, and niri's own shader programs read the frame blend
-/// state for their `niri_blend` stage. PQ content brighter than the output peak is tone
-/// mapped at draw time. Call with `None` after rendering the output so screencasts,
-/// screenshots and other outputs stay SDR.
+/// Select the fast SDR or PQ path for capture and non-DRM targets.
 pub fn set_frame_blend(renderer: &mut GlesRenderer, blend: Option<(f64, f64)>) {
-    FrameBlendState::set(renderer, blend);
+    set_gles_color(renderer, FrameColor::output(blend, false));
+}
 
-    match blend {
-        Some((lum, _)) => {
-            let scale = (lum / 10000.) as f32;
-            let program = Shaders::get(renderer).and_then(|s| s.texture_hdr.clone());
-            if let Some(program) = program {
-                renderer.set_default_tex_program_override(Some((
-                    program,
-                    vec![
-                        Uniform::new("niri_hdr_pq", 1.0f32),
-                        Uniform::new("niri_ref_lum_scale", scale),
-                        Uniform::new("niri_hdr_ref_scale", 1.0f32),
-                        // Uniform values persist in the program object; reset the
-                        // extended-linear state that BlendSurfaceRenderElement sets for
-                        // linear-content draws.
-                        Uniform::new("niri_linear", 0.0f32),
-                        Uniform::new("niri_linear_scale", 0.0f32),
-                        Uniform::new("niri_linear_to_ref", 0.0f32),
-                        Uniform::new("niri_hdr_to_sdr", 0.0f32),
-                        Uniform::new("niri_pq_gamut", 0.0f32),
-                        // Plain sRGB content on the default path uses the shader's built-in
-                        // constants.
-                        Uniform::new("niri_use_gamut", 0.0f32),
-                        // ... and never needs tone mapping (reference white fits the output).
-                        Uniform::new("niri_tonemap", 0.0f32),
-                    ],
-                )));
-            } else {
-                warn!("HDR texture shader missing; SDR content will render raw");
-            }
-            renderer
-                .set_solid_color_transform(Some(Box::new(move |color| srgb_to_pq(color, scale))));
-        }
-        None => {
-            renderer.set_default_tex_program_override(None);
-            renderer.set_solid_color_transform(None);
-        }
-    }
+fn set_gles_color(renderer: &mut GlesRenderer, color: FrameColor) -> bool {
+    FrameBlendState::set(renderer.egl_context().user_data(), color);
+    let program = if color.hdr() {
+        Shaders::get(renderer)
+            .and_then(|s| s.texture_hdr.clone())
+            .map(|program| {
+                let params = FrameBlendState::params(color, ContentColor::default());
+                (program, FrameBlendState::uniforms_for_params(params).into())
+            })
+    } else {
+        None
+    };
+    let ready = !color.hdr() || program.is_some();
+    renderer.set_default_tex_program_override(program);
+    renderer.set_solid_color_transform(solid_transform(color));
+    ready
+}
+
+fn solid_transform(color: FrameColor) -> Option<Box<dyn Fn(Color32F) -> Color32F>> {
+    color
+        .hdr()
+        .then(|| Box::new(move |c| color.transform_solid(c)) as Box<_>)
 }
 
 /// The `niri_blend` values of a Vulkan frame as custom shader uniforms, for niri's own
@@ -889,7 +754,7 @@ pub fn vulkan_blend_space_custom_uniforms(
 ) -> [smithay::backend::renderer::vulkan::CustomUniform<'static>; BLEND_UNIFORM_COUNT] {
     let p = FrameBlendState::vulkan_params_for_content(frame, ContentColor::default());
     let p = ColorBlendParams {
-        hdr_pq: 0.0,
+        linear_target: p.linear_target,
         ref_lum_scale: p.ref_lum_scale,
         ..Default::default()
     };
@@ -905,6 +770,14 @@ fn vulkan_params_custom_uniforms(
         CustomUniform {
             name: "niri_hdr_pq",
             value: CustomUniformValue::Float(p.hdr_pq),
+        },
+        CustomUniform {
+            name: "niri_linear_target",
+            value: CustomUniformValue::Float(p.linear_target),
+        },
+        CustomUniform {
+            name: "niri_encode_pq",
+            value: CustomUniformValue::Float(p.encode_pq),
         },
         CustomUniform {
             name: "niri_ref_lum_scale",
@@ -961,45 +834,30 @@ fn vulkan_params_custom_uniforms(
     ]
 }
 
-/// [`set_frame_blend`] over the TTY backend renderer.
-///
-/// On the Vulkan renderer, HDR frames install default [`ColorBlendParams`] performing the
-/// sRGB-to-PQ encode for every texture draw and a CPU transform for solid colors, mirroring
-/// the GLES default-program override.
-pub fn set_frame_blend_tty(renderer: &mut TtyRenderer, blend: Option<(f64, f64)>) {
-    match renderer {
-        TtyRenderer::Gles(multi) => set_frame_blend(multi.as_mut(), blend),
-        TtyRenderer::Vulkan(multi) => set_frame_blend_vulkan(multi.as_mut(), blend),
+/// Returns false if the required HDR conversion shader was unavailable.
+pub(super) fn set_color(renderer: &mut impl NiriRenderer, color: FrameColor) -> bool {
+    if let Some(gles) = renderer.as_gles_renderer() {
+        return set_gles_color(gles, color);
     }
+    if let Some(vk) = renderer.as_vulkan_renderer() {
+        set_vulkan_color(vk, color);
+        return true;
+    }
+    false
 }
 
-/// [`set_frame_blend`] over the Vulkan renderer.
 pub fn set_frame_blend_vulkan(renderer: &mut VulkanRenderer, blend: Option<(f64, f64)>) {
-    renderer
-        .user_data()
-        .insert_if_missing(FrameBlendState::default);
-    renderer
-        .user_data()
-        .get::<FrameBlendState>()
-        .unwrap()
-        .set_values(blend);
+    set_vulkan_color(renderer, FrameColor::output(blend, false));
+}
 
-    match blend {
-        Some((ref_lum, _)) => {
-            let scale = (ref_lum / 10000.) as f32;
-            renderer.set_default_color_params(Some(ColorBlendParams {
-                hdr_pq: 1.0,
-                ref_lum_scale: scale,
-                ..Default::default()
-            }));
-            renderer
-                .set_solid_color_transform(Some(Box::new(move |color| srgb_to_pq(color, scale))));
-        }
-        None => {
-            renderer.set_default_color_params(None);
-            renderer.set_solid_color_transform(None);
-        }
-    }
+fn set_vulkan_color(renderer: &mut VulkanRenderer, color: FrameColor) {
+    FrameBlendState::set(renderer.user_data(), color);
+    renderer.set_default_color_params(
+        color
+            .hdr()
+            .then(|| FrameBlendState::params(color, ContentColor::default())),
+    );
+    renderer.set_solid_color_transform(solid_transform(color));
 }
 
 /// Configures the renderer for rendering into an SDR capture buffer, while preserving the
@@ -1016,41 +874,19 @@ pub trait CaptureBlend {
 
 impl CaptureBlend for GlesRenderer {
     fn set_sdr_capture_blend(&mut self, reference_luminance: f64) {
-        FrameBlendState::set_sdr_capture(self, reference_luminance);
-        self.set_default_tex_program_override(None);
-        self.set_solid_color_transform(None);
+        set_gles_color(self, FrameColor::sdr(reference_luminance));
     }
 }
 
 impl CaptureBlend for VulkanRenderer {
     fn set_sdr_capture_blend(&mut self, reference_luminance: f64) {
-        self.user_data().insert_if_missing(FrameBlendState::default);
-        self.user_data()
-            .get::<FrameBlendState>()
-            .unwrap()
-            .set_sdr_capture_values(reference_luminance);
-        self.set_default_color_params(None);
-        self.set_solid_color_transform(None);
+        set_vulkan_color(self, FrameColor::sdr(reference_luminance));
     }
 }
 
 impl CaptureBlend for TtyRenderer<'_> {
     fn set_sdr_capture_blend(&mut self, reference_luminance: f64) {
-        match self {
-            TtyRenderer::Gles(multi) => {
-                CaptureBlend::set_sdr_capture_blend(multi.as_mut(), reference_luminance)
-            }
-            TtyRenderer::Vulkan(multi) => {
-                let vk: &mut VulkanRenderer = multi.as_mut();
-                vk.user_data().insert_if_missing(FrameBlendState::default);
-                vk.user_data()
-                    .get::<FrameBlendState>()
-                    .unwrap()
-                    .set_sdr_capture_values(reference_luminance);
-                vk.set_default_color_params(None);
-                vk.set_solid_color_transform(None);
-            }
-        }
+        set_color(self, FrameColor::sdr(reference_luminance));
     }
 }
 
@@ -1077,6 +913,20 @@ fn bt709_to_bt2020(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
 /// CPU counterpart of the shaders' `niri_blend`: encodes an electrical sRGB premultiplied
 /// color into PQ/BT.2020 for the given SDR reference luminance scale (reference / 10000).
 pub fn srgb_to_pq(color: Color32F, ref_lum_scale: f32) -> Color32F {
+    transform_srgb(color, |c| pq_encode(c * ref_lum_scale))
+}
+
+impl FrameColor {
+    pub(super) fn transform_solid(self, color: Color32F) -> Color32F {
+        match self.encoding {
+            Encoding::Sdr => color,
+            Encoding::Pq => srgb_to_pq(color, self.ref_lum_scale),
+            Encoding::Linear => transform_srgb(color, |c| c * self.ref_lum_scale * 100.),
+        }
+    }
+}
+
+fn transform_srgb(color: Color32F, encode: impl Fn(f32) -> f32) -> Color32F {
     let a = color.a();
     let unpremul = |c: f32| if a > 0. { c / a } else { c };
 
@@ -1086,12 +936,7 @@ pub fn srgb_to_pq(color: Color32F, ref_lum_scale: f32) -> Color32F {
 
     let (r2020, g2020, b2020) = bt709_to_bt2020(r, g, b);
 
-    Color32F::new(
-        pq_encode(r2020 * ref_lum_scale) * a,
-        pq_encode(g2020 * ref_lum_scale) * a,
-        pq_encode(b2020 * ref_lum_scale) * a,
-        a,
-    )
+    Color32F::new(encode(r2020) * a, encode(g2020) * a, encode(b2020) * a, a)
 }
 
 /// LUT-accelerated CPU encode of a premultiplied ARGB8888 buffer (little-endian, so B,G,R,A
@@ -1238,11 +1083,8 @@ impl SrgbToPqEncoder {
 /// A surface-tree render element that knows how its content relates to the output blend space
 /// (from its committed image description).
 ///
-/// For blend-space (PQ) content the frame-wide blend-space texture program is suspended around
-/// the draw, so the client's PQ values pass through numerically, and underlying storage is
-/// delegated so direct scanout keeps working. For scRGB content the frame program is swapped
-/// for one applying the absolute scRGB encode, and direct scanout is prevented (the raw linear
-/// buffer must not reach a PQ-signalled connector).
+/// Live and frozen surface buffers share the same per-draw color handling. The
+/// original element still performs the draw so its buffer read fence is published.
 #[derive(Debug)]
 pub struct BlendSurfaceRenderElement<R: Renderer> {
     inner: WaylandSurfaceRenderElement<R>,
@@ -1264,126 +1106,6 @@ impl<R: Renderer> BlendSurfaceRenderElement<R> {
 
     pub fn content(&self) -> ContentColor {
         self.content
-    }
-}
-
-/// Adjusts the frame's default-texture-program override for a draw of the given content,
-/// returning the previous override to restore afterwards (`None` = nothing was changed).
-///
-/// HDR PQ client content suspends the override on HDR frames (numeric passthrough) and installs
-/// the HDR-to-SDR texture program on SDR capture frames. Extended-linear content installs the
-/// blend texture program with the `niri_linear` state set — on HDR *and* SDR frames: raw
-/// extended-linear values are meaningless on an SDR framebuffer (channels above 1.0 clamp to full
-/// scale, blowing bright colors out to white), so SDR frames get the reference-white-anchored SDR
-/// encode from the shader instead of a passthrough.
-fn adjust_tex_program_for_content(
-    frame: &mut GlesFrame,
-    content: ContentColor,
-) -> Option<
-    Option<(
-        smithay::backend::renderer::gles::GlesTexProgram,
-        Vec<Uniform<'static>>,
-    )>,
-> {
-    match content {
-        // Plain sRGB SDR content uses the frame's default path (the blend-space program on
-        // HDR frames, no transform on SDR frames).
-        ContentColor::Sdr {
-            gamut: ContentGamut::Srgb,
-        } => None,
-        // Wide-gamut SDR content needs the gamut uniform on HDR frames; on SDR frames it
-        // passes through like any SDR content.
-        ContentColor::Sdr { .. } => {
-            if !FrameBlendState::is_hdr_frame(frame) {
-                return None;
-            }
-            let program = Shaders::get_from_frame(frame).texture_hdr.clone();
-            let saved = frame.take_tex_program_override();
-            let Some(program) = saved.as_ref().map(|(p, _)| p.clone()).or(program) else {
-                // Shader failed to compile at startup (already warned); render raw.
-                return None;
-            };
-            let uniforms = FrameBlendState::uniforms_for_content(frame, content);
-            crate::audit_texture_program!("texture_hdr");
-            frame.set_tex_program_override(Some((program, uniforms.into())));
-            Some(saved)
-        }
-        ContentColor::HdrPq {
-            gamut,
-            peak,
-            ref_lum,
-        } => {
-            let saved = frame.take_tex_program_override();
-            if FrameBlendState::is_hdr_frame(frame) {
-                let (_, ref_lum_scale, frame_max_lum) = FrameBlendState::values_from_frame(frame);
-                let ref_scale = hdr_ref_scale(ref_lum_scale, ref_lum);
-                let scaled_max = peak.scaled_for_output(true, f64::from(ref_scale));
-                let tonemap = tonemap_needed(scaled_max, f64::from(frame_max_lum));
-                // Content whose reference white differs from the output's is rescaled in
-                // linear light, which also forces the decode/re-encode path.
-                let rescale = hdr_ref_scale_needed(ref_lum_scale, ref_lum);
-                match gamut.matrix_to(true) {
-                    // BT.2020-container PQ within the output's peak and at its reference
-                    // white passes through numerically.
-                    None if !tonemap && !rescale => saved.is_some().then_some(saved),
-                    // Other containers are decoded, converted and re-encoded; content
-                    // brighter than the output peak is additionally tone mapped.
-                    _ => {
-                        let program = Shaders::get_from_frame(frame).texture_hdr.clone();
-                        let Some(program) = saved.as_ref().map(|(p, _)| p.clone()).or(program)
-                        else {
-                            return saved.is_some().then_some(saved);
-                        };
-                        let uniforms = FrameBlendState::uniforms_for_content(frame, content);
-                        crate::audit_texture_program!("texture_hdr");
-                        frame.set_tex_program_override(Some((program, uniforms.into())));
-                        Some(saved)
-                    }
-                }
-            } else if let Some(program) = Shaders::get_from_frame(frame).texture_hdr_to_sdr.clone()
-            {
-                let (_, ref_lum_scale, frame_max_lum) = FrameBlendState::values_from_frame(frame);
-                let ref_scale = hdr_ref_scale(ref_lum_scale, ref_lum);
-                let scaled_max = peak.scaled_for_output(false, f64::from(ref_scale));
-                let mut uniforms = vec![
-                    Uniform::new("niri_ref_lum_scale", ref_lum_scale),
-                    // Rescale the content's reference white to the capture's, matching what
-                    // the composited frame shows before it is converted back to SDR.
-                    Uniform::new("niri_hdr_ref_scale", ref_scale),
-                ];
-                // Convert the container gamut to BT.709; the uniform (rather than the
-                // shader's built-in 2020 constant) also covers non-2020 containers.
-                uniforms.extend(gamut_uniforms(true, gamut.matrix_to(false)));
-                // Compress the headroom above the SDR reference white instead of clipping
-                // it (uniform values persist in the program, so always set the state).
-                uniforms.extend(FrameBlendState::tonemap_uniforms(
-                    tonemap_needed(scaled_max, f64::from(frame_max_lum)),
-                    scaled_max.unwrap_or(0.),
-                    f64::from(ref_lum_scale) * 10000.,
-                    f64::from(frame_max_lum),
-                ));
-                crate::audit_texture_program!("texture_hdr_to_sdr");
-                frame.override_default_tex_program(program, uniforms);
-                Some(saved)
-            } else {
-                warn!("HDR-to-SDR texture shader missing; HDR capture will render raw");
-                Some(saved)
-            }
-        }
-        ContentColor::Linear { .. } => {
-            let program = Shaders::get_from_frame(frame).texture_hdr.clone();
-            let saved = frame.take_tex_program_override();
-            // Prefer the frame override's program; on SDR frames (no override) fall back to
-            // the blend shader directly.
-            let Some(program) = saved.as_ref().map(|(p, _)| p.clone()).or(program) else {
-                // Shader failed to compile at startup (already warned); render raw.
-                return None;
-            };
-            let uniforms = FrameBlendState::uniforms_for_content(frame, content);
-            crate::audit_texture_program!("texture_hdr");
-            frame.set_tex_program_override(Some((program, uniforms.into())));
-            Some(saved)
-        }
     }
 }
 
@@ -1436,111 +1158,30 @@ where
     }
 }
 
-impl RenderElement<GlesRenderer> for BlendSurfaceRenderElement<GlesRenderer> {
+impl<R: NiriRenderer> RenderElement<R> for BlendSurfaceRenderElement<R> {
     fn draw(
         &self,
-        frame: &mut GlesFrame<'_, '_>,
+        frame: &mut R::Frame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
-    ) -> Result<(), GlesError> {
-        let saved = adjust_tex_program_for_content(frame, self.content);
-        let res = RenderElement::<GlesRenderer>::draw(
-            &self.inner,
-            frame,
-            src,
-            dst,
-            damage,
-            opaque_regions,
-            cache,
-        );
-        if let Some(saved) = saved {
-            frame.set_tex_program_override(saved);
+    ) -> Result<(), R::Error> {
+        with_texture_color::<R, _>(frame, Some(self.content), |frame| {
+            RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache)
+        })
+    }
+
+    fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        // DRM can turn a fullscreen single pixel into a clear color. That would
+        // bypass the texture shader and treat its contents as ordinary SDR.
+        if self.content != ContentColor::default()
+            && smithay::wayland::single_pixel_buffer::get_single_pixel_buffer(self.inner.buffer())
+                .is_ok()
+        {
+            return None;
         }
-        res
-    }
-
-    fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
-        // Raw buffer values must never reach a connector whose signal differs from them
-        // (e.g. an extended-linear buffer on any output, or an SDR buffer on a PQ output);
-        // the TTY backend guards this by handing the DrmCompositor a per-element
-        // ScanoutColorTransform for every window surface, which either programs the
-        // conversion into the plane's color pipeline or keeps the element composited.
-        self.inner.underlying_storage(renderer)
-    }
-}
-
-impl RenderElement<VulkanRenderer> for BlendSurfaceRenderElement<VulkanRenderer> {
-    fn draw(
-        &self,
-        frame: &mut VulkanFrame<'_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-        cache: Option<&UserDataMap>,
-    ) -> Result<(), smithay::backend::renderer::vulkan::VulkanError> {
-        let params = FrameBlendState::vulkan_params_for_content(frame, self.content);
-        let prev = frame.take_color_params_override();
-        frame.set_color_params_override(Some(params));
-        let res = RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
-        frame.set_color_params_override(prev);
-        res
-    }
-
-    fn underlying_storage(&self, renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
-        // Only sampled into offscreen xray content; never reaches scanout directly.
-        self.inner.underlying_storage(renderer)
-    }
-}
-
-impl<'render> RenderElement<TtyRenderer<'render>>
-    for BlendSurfaceRenderElement<TtyRenderer<'render>>
-{
-    fn draw(
-        &self,
-        frame: &mut TtyFrame<'render, '_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-        cache: Option<&UserDataMap>,
-    ) -> Result<(), TtyRendererError<'render>> {
-        let saved = frame
-            .as_gles_frame()
-            .and_then(|gles_frame| adjust_tex_program_for_content(gles_frame, self.content));
-        let saved_vk = if let crate::backend::tty::TtyFrame::Vulkan(multi) = &mut *frame {
-            let vk_frame: &mut VulkanFrame = multi.as_mut();
-            let params = FrameBlendState::vulkan_params_for_content(vk_frame, self.content);
-            let prev = vk_frame.take_color_params_override();
-            vk_frame.set_color_params_override(Some(params));
-            Some(prev)
-        } else {
-            None
-        };
-        let res = RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
-        if let Some(saved) = saved {
-            if let Some(gles_frame) = frame.as_gles_frame() {
-                gles_frame.set_tex_program_override(saved);
-            }
-        }
-        if let Some(prev) = saved_vk {
-            if let crate::backend::tty::TtyFrame::Vulkan(multi) = &mut *frame {
-                let vk_frame: &mut VulkanFrame = multi.as_mut();
-                vk_frame.set_color_params_override(prev);
-            }
-        }
-        res
-    }
-
-    fn underlying_storage(
-        &self,
-        renderer: &mut TtyRenderer<'render>,
-    ) -> Option<UnderlyingStorage<'_>> {
-        // Raw buffer values must never reach a connector whose signal differs from them;
-        // see the GlesRenderer impl above for how the TTY backend guards this.
         self.inner.underlying_storage(renderer)
     }
 }

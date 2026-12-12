@@ -19,9 +19,7 @@ use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blend::FrameBlendState;
 use crate::render_helpers::blur::{Blur, BlurOptions, VulkanBlur};
-use crate::render_helpers::renderer::{
-    create_intermediate, with_format_fallback, AsGlesFrame as _, FrameColor,
-};
+use crate::render_helpers::renderer::{create_intermediate, AsGlesFrame as _, FrameColor};
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::render_helpers::texture::with_texture_color;
 use crate::utils::region::TransformedRegion;
@@ -243,7 +241,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             } else {
                 trace!("creating framebuffer texture sized {} × {}", size.w, size.h);
                 let renderer = guard.as_mut();
-                let texture = with_format_fallback(color.format(), |format| {
+                let texture = color.with_format_fallback(color.format(), |format| {
                     create_intermediate(renderer, format, size)
                 })?;
                 inner.framebuffer.insert(texture)
@@ -256,6 +254,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 if let Err(err) = b.prepare_textures(
                     |fourcc, size| create_intermediate(renderer, fourcc, size),
                     framebuffer,
+                    color,
                     *options,
                 ) {
                     warn!("error preparing blur textures: {err:?}");
@@ -490,7 +489,7 @@ impl FramebufferEffectElement {
         } else {
             trace!("creating framebuffer texture sized {} × {}", size.w, size.h);
             let renderer = guard.as_mut();
-            let texture = with_format_fallback(color.format(), |format| {
+            let texture = color.with_format_fallback(color.format(), |format| {
                 create_intermediate(renderer, format, size)
             })?;
             inner.framebuffer.insert(texture)

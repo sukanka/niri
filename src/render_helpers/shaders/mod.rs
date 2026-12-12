@@ -156,8 +156,8 @@ impl Shaders {
                 concat!(
                     include_str!("clipped_surface.frag"),
                     include_str!("rounding_alpha.frag"),
-                    include_str!("postprocess.frag"),
                     include_str!("hdr.frag"),
+                    include_str!("postprocess.frag"),
                 ),
                 &with_blend_uniform_names(&[
                     UniformName::new("niri_scale", UniformType::_1f),
@@ -480,8 +480,8 @@ impl Shaders {
             let src = concat!(
                 include_str!("clipped_surface.frag"),
                 include_str!("rounding_alpha.frag"),
-                include_str!("postprocess.frag"),
                 include_str!("hdr.frag"),
+                include_str!("postprocess.frag"),
             );
             let uniforms = with_blend_uniform_names(&[
                 UniformName::new("niri_scale", UniformType::_1f),

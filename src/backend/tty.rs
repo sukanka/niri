@@ -88,8 +88,9 @@ use super::{
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
 use crate::niri::{Niri, RedrawState, State};
-use crate::render_helpers::blend::{self, set_frame_blend_tty, DEFAULT_REFERENCE_LUMINANCE};
+use crate::render_helpers::blend::{self, DEFAULT_REFERENCE_LUMINANCE};
 use crate::render_helpers::debug::draw_damage;
+use crate::render_helpers::linear::TtyComposition;
 use crate::render_helpers::renderer::{AsGlesRenderer, AsVulkanRenderer};
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
@@ -448,6 +449,7 @@ struct Surface {
     /// luminance))` = HDR, `None` = SDR. Blend changes alter shader output without damaging
     /// anything, so a change forces a full redraw.
     last_blend: Option<Option<(f64, f64)>>,
+    composition: TtyComposition,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     /// Whether the last rendered frame did direct scan-out on the primary plane. `None` until
     /// the first frame. Used to log scan-out transitions.
@@ -2123,6 +2125,7 @@ impl Tty {
             wants_10bit_formats,
             failed_color_state: None,
             last_blend: None,
+            composition: TtyComposition::default(),
             compositor,
             dmabuf_feedback,
             was_direct_scanout: None,
@@ -2670,7 +2673,14 @@ impl Tty {
         // The connector state is only *staged* here; smithay applies it inside its own commit
         // as a single atomic modeset together with mode, CRTC and plane state (committing
         // connector color properties standalone hangs some drivers, notably nvidia).
-        let (blend_hdr, blend_ll_dv, reference_luminance, edid_hdr, peak_override) = {
+        let (
+            blend_hdr,
+            blend_ll_dv,
+            reference_luminance,
+            edid_hdr,
+            peak_override,
+            linear_requested,
+        ) = {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
             let hdr_config = output_config.and_then(|o| o.hdr.clone());
@@ -2753,6 +2763,7 @@ impl Tty {
                     .edid_hdr
                     .for_frame(staged, surface.dolby_vision, peak),
                 peak,
+                hdr_config.is_some_and(|h| h.linear_blending),
             )
         };
 
@@ -2775,7 +2786,28 @@ impl Tty {
         // force a full redraw. The cursor plane's contents bypass the renderer entirely, so
         // they get the equivalent sRGB-to-PQ encode on the CPU instead.
         let blend = blend_hdr.then_some((reference_luminance, peak_luminance));
-        if surface.last_blend != Some(blend) {
+        let mut renderer = match self.gpu_manager.renderer(
+            &render_node,
+            &device.render_node.unwrap_or(self.primary_render_node),
+            surface.compositor.format(),
+        ) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                warn!(%render_node, "error creating renderer for output GPU: {err:?}");
+                return rv;
+            }
+        };
+
+        // Prepare before building snapshots. Only the staged HDR signal may use
+        // linear composition, and a failed FP16 probe must leave the fast path intact.
+        let changed = surface.composition.prepare(
+            &mut renderer,
+            output.current_mode().unwrap().size,
+            blend,
+            linear_requested,
+        );
+        let linear = surface.composition.linear();
+        if surface.last_blend != Some(blend) || changed {
             surface.last_blend = Some(blend);
             surface.compositor.reset_buffers();
             surface
@@ -2798,19 +2830,6 @@ impl Tty {
                 }));
         }
 
-        let mut renderer = match self.gpu_manager.renderer(
-            &render_node,
-            &device.render_node.unwrap_or(self.primary_render_node),
-            surface.compositor.format(),
-        ) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                warn!(%render_node, "error creating renderer for output GPU: {err:?}");
-                return rv;
-            }
-        };
-
-        // Render the elements.
         let ctx = RenderCtx {
             renderer: &mut renderer,
             target: RenderTarget::Output,
@@ -2847,6 +2866,7 @@ impl Tty {
                 .as_ref()
                 .is_some_and(|props| props.previous_blob.is_some());
         let post_blend = (blend_hdr
+            && !linear
             && !blend_ll_dv
             && !surface.hdr_vsif_recovery.in_progress()
             && !gamma_in_use
@@ -2909,7 +2929,9 @@ impl Tty {
             if debug.disable_cursor_plane {
                 flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
             }
-            if blend_ll_dv || surface.hdr_vsif_recovery.in_progress() {
+            if linear || blend_ll_dv || surface.hdr_vsif_recovery.in_progress() {
+                // Linear composition must include all planes, even the cursor,
+                // so all alpha blending happens before the one PQ encode.
                 // Keep experimental LLDV and VSIF recovery on a compositor buffer
                 // encoded for the staged signal.
                 // Direct scanout and cursor/overlay planes can select other formats or
@@ -2948,16 +2970,20 @@ impl Tty {
 
         // Hand them over to the DRM.
         let attempted = surface.compositor.pending_color_state();
-        set_frame_blend_tty(&mut renderer, blend);
         let drm_compositor = &mut surface.compositor;
-        let render_frame_result = drm_compositor.render_frame::<_, _>(
+        let render_frame_result = drm_compositor.render_frame_with_composition(
             &mut renderer,
             &elements,
             [0.; 4],
             flags,
             presentation_mode,
+            |tracker, renderer, target, age, elements, clear| {
+                surface
+                    .composition
+                    .render(tracker, renderer, target, age, elements, clear)
+            },
         );
-        set_frame_blend_tty(&mut renderer, None);
+        surface.composition.finish(&mut renderer);
         match render_frame_result {
             Ok(res) => {
                 // Log primary-plane scan-out transitions with the per-element denial
@@ -3036,6 +3062,7 @@ impl Tty {
                                 HdrSignal::Hdr10
                             }),
                             peak_override,
+                            linear_blending: linear,
                         },
                     };
                     let mut frame_status = FrameRenderStatus::new(is_direct_scanout, &res.states);
@@ -3111,6 +3138,10 @@ impl Tty {
         // The timer also drives deferred color transitions. An immediate redraw here can
         // spin on a busy swapchain when no pixels changed.
         queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+        if linear && !surface.composition.linear() {
+            // The failed linear pass submitted nothing. Rebuild in PQ even on an idle desktop.
+            niri.queue_redraw(output);
+        }
 
         rv
     }

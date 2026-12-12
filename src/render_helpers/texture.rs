@@ -14,9 +14,11 @@ use smithay::backend::renderer::{
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
-use super::blend::{ContentColor, FrameBlendState};
+use super::blend::{hdr_ref_scale_needed, ContentColor, FrameBlendState};
 use super::memory::MemoryBuffer;
-use super::renderer::{HasOffscreen, NativeFrame, NiriCaptureRenderer, NiriRenderer};
+use super::renderer::{
+    Encoding, FrameColor, HasOffscreen, NativeFrame, NiriCaptureRenderer, NiriRenderer,
+};
 use super::shaders::Shaders;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::backend::tty_renderer::{GlesApi, TtyOffscreen, VulkanApi};
@@ -281,23 +283,47 @@ impl<T: Texture> Element for TextureRenderElement<T> {
 pub(super) fn with_texture_color<'f, 'b: 'f, R: HasOffscreen + 'f, T>(
     frame: &mut R::Frame<'f, 'b>,
     content: Option<ContentColor>,
-    draw: impl FnOnce(&mut R::Frame<'f, 'b>) -> T,
-) -> T {
+    draw: impl FnOnce(&mut R::Frame<'f, 'b>) -> Result<T, R::Error>,
+) -> Result<T, R::Error> {
     if content == Some(ContentColor::default()) {
         return draw(frame);
     }
     match R::native_frame(frame) {
         NativeFrame::Gles(gles) => {
-            let saved = gles.take_tex_program_override();
-            if let Some(content) = content {
-                // texture_hdr embeds the same niri_blend stage as clipped surfaces,
-                // including the PQ-to-SDR and extended-linear paths for captures.
-                if let Some(program) = Shaders::get_from_frame(gles).texture_hdr.clone() {
-                    let uniforms = FrameBlendState::uniforms_for_content(gles, content);
-                    crate::audit_texture_program!("texture_hdr");
-                    gles.override_default_tex_program(program, uniforms.into());
+            let program = if let Some(content) = content {
+                let color = FrameColor::gles(gles);
+                let params = FrameBlendState::params(color, content);
+                // PQ passthrough is valid only on the fast PQ path. The FP16 scene
+                // needs a decode even when primaries and reference white match.
+                let passthrough = match content {
+                    ContentColor::Sdr { .. } => !color.hdr(),
+                    ContentColor::HdrPq { ref_lum, .. } => {
+                        color.encoding == Encoding::Pq
+                            && params.pq_gamut == 0.
+                            && !hdr_ref_scale_needed(color.ref_lum_scale, ref_lum)
+                    }
+                    ContentColor::Linear { .. } => false,
+                };
+                if passthrough {
+                    None
+                } else {
+                    let shaders = Shaders::get_from_frame(gles);
+                    let program =
+                        if params.hdr_to_sdr > 0.5 && shaders.texture_hdr_to_sdr.is_some() {
+                            crate::audit_texture_program!("texture_hdr_to_sdr");
+                            shaders.texture_hdr_to_sdr.clone()
+                        } else {
+                            crate::audit_texture_program!("texture_hdr");
+                            shaders.texture_hdr.clone()
+                        }
+                        .ok_or_else(R::missing_color_shader)?;
+                    Some((program, FrameBlendState::uniforms_for_params(params).into()))
                 }
-            }
+            } else {
+                None
+            };
+            let saved = gles.take_tex_program_override();
+            gles.set_tex_program_override(program);
             let result = draw(frame);
             let NativeFrame::Gles(gles) = R::native_frame(frame) else {
                 unreachable!()

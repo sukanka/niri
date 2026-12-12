@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use anyhow::Context as _;
 use smithay::backend::allocator::Fourcc;
@@ -19,10 +19,7 @@ use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use super::encompassing_geo;
-use super::renderer::{
-    create_intermediate, with_format_fallback, AsGlesFrame as _, FrameColor, HasOffscreen,
-    NiriCaptureRenderer,
-};
+use super::renderer::{create_intermediate, AsGlesFrame as _, FrameColor, NiriCaptureRenderer};
 use super::texture::with_texture_color;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::backend::tty_renderer::TtyOffscreen;
@@ -100,109 +97,6 @@ pub struct OffscreenData {
     pub states: RenderElementStates,
 }
 
-/// OutputDamageTracker starts its own frame. Observe its color on the first visible
-/// draw, before sampling clients. If the space changed, restart with a clean target
-/// and full damage. No probe frame or readback is needed on stable or idle frames.
-struct ObserveColor<'a, E> {
-    element: E,
-    pass: &'a PassColor,
-}
-
-struct PassColor {
-    previous: Cell<Option<FrameColor>>,
-    observed: Cell<Option<FrameColor>>,
-    hdr_source: bool,
-}
-
-impl PassColor {
-    fn accepts(&self, color: FrameColor) -> bool {
-        // A fresh FP16 snapshot is suitable in either space. Only restart when
-        // the allocation was too narrow or partial damage would mix encodings.
-        self.previous
-            .get()
-            .map_or(self.hdr_source || !color.hdr, |old| color == old)
-    }
-}
-
-impl<E: Element> Element for ObserveColor<'_, E> {
-    fn id(&self) -> &Id {
-        self.element.id()
-    }
-    fn current_commit(&self) -> CommitCounter {
-        self.element.current_commit()
-    }
-    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        self.element.geometry(scale)
-    }
-    fn transform(&self) -> Transform {
-        self.element.transform()
-    }
-    fn src(&self) -> Rectangle<f64, Buffer> {
-        self.element.src()
-    }
-    fn damage_since(
-        &self,
-        scale: Scale<f64>,
-        commit: Option<CommitCounter>,
-    ) -> DamageSet<i32, Physical> {
-        self.element.damage_since(scale, commit)
-    }
-    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        self.element.opaque_regions(scale)
-    }
-    fn alpha(&self) -> f32 {
-        self.element.alpha()
-    }
-    fn kind(&self) -> Kind {
-        self.element.kind()
-    }
-    fn is_framebuffer_effect(&self) -> bool {
-        self.element.is_framebuffer_effect()
-    }
-}
-
-impl<E> ObserveColor<'_, E> {
-    fn matches<R: HasOffscreen>(&self, frame: &mut R::Frame<'_, '_>) -> bool {
-        let color = self.pass.observed.get().unwrap_or_else(|| {
-            let color = FrameColor::from_frame::<R>(frame);
-            self.pass.observed.set(Some(color));
-            color
-        });
-        self.pass.accepts(color)
-    }
-}
-
-impl<R: HasOffscreen, E: RenderElement<R>> RenderElement<R> for ObserveColor<'_, E> {
-    fn capture_framebuffer(
-        &self,
-        frame: &mut R::Frame<'_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        cache: &UserDataMap,
-    ) -> Result<(), R::Error> {
-        if self.matches::<R>(frame) {
-            self.element.capture_framebuffer(frame, src, dst, cache)?;
-        }
-        Ok(())
-    }
-
-    fn draw(
-        &self,
-        frame: &mut R::Frame<'_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-        cache: Option<&UserDataMap>,
-    ) -> Result<(), R::Error> {
-        if self.matches::<R>(frame) {
-            self.element
-                .draw(frame, src, dst, damage, opaque_regions, cache)?;
-        }
-        Ok(())
-    }
-}
-
 impl OffscreenBuffer {
     pub fn render<R: NiriCaptureRenderer>(
         &self,
@@ -227,19 +121,9 @@ impl OffscreenBuffer {
 
         let geo = encompassing_geo(scale, elements.iter());
         let mut inner = self.inner.borrow_mut();
-        let known = FrameColor::for_renderer(renderer);
-        let pass = PassColor {
-            previous: Cell::new(known.or_else(|| inner.as_ref().map(|i| i.color))),
-            observed: Cell::new(None),
-            hdr_source,
-        };
-        let elements = Vec::from_iter(elements.iter().map(|ele| ObserveColor {
-            element: RelocateRenderElement::from_element(
-                ele,
-                geo.loc.upscale(-1),
-                Relocate::Relative,
-            ),
-            pass: &pass,
+        let frame_color = FrameColor::for_renderer(renderer);
+        let elements = Vec::from_iter(elements.iter().map(|ele| {
+            RelocateRenderElement::from_element(ele, geo.loc.upscale(-1), Relocate::Relative)
         }));
 
         // Guard against empty elements producing a zero size.
@@ -271,7 +155,7 @@ impl OffscreenBuffer {
                 reason = &size_string;
 
                 *inner = None;
-            } else if *prev_hdr_source != hdr_source || known.is_some_and(|c| c != *color) {
+            } else if *prev_hdr_source != hdr_source || frame_color != *color {
                 reason = "content precision or blend space changed";
                 *inner = None;
             } else if !texture.is_unique_reference() {
@@ -287,107 +171,96 @@ impl OffscreenBuffer {
             reason = "first render";
         }
 
-        loop {
-            let slot = &mut *inner;
-            let inner = if let Some(inner) = slot.as_mut() {
-                inner
-            } else {
-                trace!("creating new texture: {reason}");
-                let span = tracy_client::span!("creating offscreen buffer");
-                span.emit_text(reason);
+        let slot = &mut *inner;
+        let inner = if let Some(inner) = slot.as_mut() {
+            inner
+        } else {
+            trace!("creating new texture: {reason}");
+            let span = tracy_client::span!("creating offscreen buffer");
+            span.emit_text(reason);
 
-                let preferred = if hdr_source {
-                    Fourcc::Abgr16161616f
-                } else {
-                    pass.previous.get().unwrap_or_default().format()
-                };
-                let texture = with_format_fallback(preferred, |format| {
+            let preferred = if hdr_source {
+                Fourcc::Abgr16161616f
+            } else {
+                frame_color.format()
+            };
+            let texture = frame_color
+                .with_format_fallback(preferred, |format| {
                     create_intermediate(renderer, format, src_size)
                 })
                 .context("error creating texture")?;
-                let texture = R::wrap_offscreen(texture);
+            let texture = R::wrap_offscreen(texture);
 
-                let buffer_size = src_size.to_logical(1, Transform::Normal).to_physical(1);
-                let damage = OutputDamageTracker::new(buffer_size, scale, Transform::Normal);
+            let buffer_size = src_size.to_logical(1, Transform::Normal).to_physical(1);
+            let damage = OutputDamageTracker::new(buffer_size, scale, Transform::Normal);
 
-                self.outer_damage.borrow_mut().reset();
-                slot.insert(Inner {
-                    texture,
-                    color: pass.previous.get().unwrap_or_default(),
-                    hdr_source,
-                    renderer_context_id: SmithayContextId::erased(&renderer.context_id()),
-                    scale,
-                    damage,
-                })
-            };
-
-            // When leaving the old texture as is, its size might be bigger than src_size.
-            let texture_size = inner.texture.size();
-            let buffer_size = texture_size.to_logical(1, Transform::Normal).to_physical(1);
-
-            // Recreate the damage tracker if the scale changes. We already recreate it for buffer
-            // size changes, and transform is always Normal.
-            if inner.scale != scale {
-                inner.scale = scale;
-
-                trace!("recreating damage tracker due to scale change");
-                inner.damage = OutputDamageTracker::new(buffer_size, scale, Transform::Normal);
-                self.outer_damage.borrow_mut().reset();
-            }
-
-            let res = {
-                let texture = R::unwrap_offscreen(&mut inner.texture)
-                    .context("offscreen texture renderer mismatch")?;
-                let mut target = renderer.bind(texture)?;
-                inner
-                    .damage
-                    .render_output(renderer, &mut target, 1, &elements, Color32F::TRANSPARENT)
-                    .context("error rendering")?
-            };
-
-            if let Some(color) = pass.observed.get() {
-                if !pass.accepts(color) {
-                    pass.previous.set(Some(color));
-                    reason = "blend space changed";
-                    *slot = None;
-                    continue;
-                }
-                inner.color = color;
-            }
-
-            // Add the resulting damage to the outer tracker.
-            if let Some(damage) = res.damage {
-                // OutputDamageTracker gives us Physical coordinate space, but it's actually the
-                // Buffer space because we were rendering to a texture.
-                let size = buffer_size.to_logical(1);
-                let damage = damage
-                    .iter()
-                    .map(|rect| rect.to_logical(1).to_buffer(1, Transform::Normal, &size));
-                self.outer_damage.borrow_mut().add(damage);
-            }
-
-            let elem = OffscreenRenderElement {
-                id: self.id.clone(),
-                texture: AnimationTexture {
-                    texture: inner.texture.clone(),
-                    color: inner.color,
-                },
-                renderer_context_id: inner.renderer_context_id.clone(),
+            self.outer_damage.borrow_mut().reset();
+            slot.insert(Inner {
+                texture,
+                color: frame_color,
+                hdr_source,
+                renderer_context_id: SmithayContextId::erased(&renderer.context_id()),
                 scale,
-                damage: self.outer_damage.borrow().snapshot(),
-                offset,
-                src_size,
-                alpha: 1.,
-                kind: Kind::Unspecified,
-            };
+                damage,
+            })
+        };
 
-            let data = OffscreenData {
-                id: self.id.clone(),
-                states: res.states,
-            };
+        // When leaving the old texture as is, its size might be bigger than src_size.
+        let texture_size = inner.texture.size();
+        let buffer_size = texture_size.to_logical(1, Transform::Normal).to_physical(1);
 
-            return Ok((elem, res.sync, data));
+        // Recreate the damage tracker if the scale changes. We already recreate it for buffer
+        // size changes, and transform is always Normal.
+        if inner.scale != scale {
+            inner.scale = scale;
+
+            trace!("recreating damage tracker due to scale change");
+            inner.damage = OutputDamageTracker::new(buffer_size, scale, Transform::Normal);
+            self.outer_damage.borrow_mut().reset();
         }
+
+        let res = {
+            let texture = R::unwrap_offscreen(&mut inner.texture)
+                .context("offscreen texture renderer mismatch")?;
+            let mut target = renderer.bind(texture)?;
+            inner
+                .damage
+                .render_output(renderer, &mut target, 1, &elements, Color32F::TRANSPARENT)
+                .context("error rendering")?
+        };
+
+        // Add the resulting damage to the outer tracker.
+        if let Some(damage) = res.damage {
+            // OutputDamageTracker gives us Physical coordinate space, but it's actually the
+            // Buffer space because we were rendering to a texture.
+            let size = buffer_size.to_logical(1);
+            let damage = damage
+                .iter()
+                .map(|rect| rect.to_logical(1).to_buffer(1, Transform::Normal, &size));
+            self.outer_damage.borrow_mut().add(damage);
+        }
+
+        let elem = OffscreenRenderElement {
+            id: self.id.clone(),
+            texture: AnimationTexture {
+                texture: inner.texture.clone(),
+                color: inner.color,
+            },
+            renderer_context_id: inner.renderer_context_id.clone(),
+            scale,
+            damage: self.outer_damage.borrow().snapshot(),
+            offset,
+            src_size,
+            alpha: 1.,
+            kind: Kind::Unspecified,
+        };
+
+        let data = OffscreenData {
+            id: self.id.clone(),
+            states: res.states,
+        };
+
+        Ok((elem, res.sync, data))
     }
 }
 
@@ -641,7 +514,7 @@ mod tests {
             )
             .unwrap();
             let (first, _, _) = buffer.render(&mut renderer, scale, &elements).unwrap();
-            assert_eq!(first.texture.color.hdr, blend.is_some());
+            assert_eq!(first.texture.color.hdr(), blend.is_some());
             let expected_format = if blend.is_some() {
                 hdr_format
             } else {

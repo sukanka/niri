@@ -234,6 +234,10 @@ pub struct Hdr {
     /// HDR signalling format, configured as a child node. Defaults to HDR10.
     #[knuffel(child, unwrap(argument, str), default)]
     pub signal: HdrSignal,
+    /// Composite HDR frames in linear BT.2020 on a floating-point target before PQ encoding.
+    /// This forces composition, including the cursor, when supported.
+    #[knuffel(child, unwrap(argument), default)]
+    pub linear_blending: bool,
     /// Luminance, in cd/m² (nits), that SDR white (the value 1.0) is mapped to while the output is
     /// in HDR mode. Defaults to 203 cd/m² (the BT.2408 reference white) when unset.
     #[knuffel(child, unwrap(argument))]
@@ -715,8 +719,23 @@ mod tests {
             let hdr = config.outputs.0[0].hdr.as_ref().unwrap();
             assert_eq!(hdr.signal, HdrSignal::Hdr10);
             assert_eq!(hdr.mode, HdrMode::Auto);
+            assert!(!hdr.linear_blending);
         }
         assert_eq!(Hdr::default().signal, HdrSignal::Hdr10);
+    }
+
+    #[test]
+    fn parse_hdr_linear_blending() {
+        for enabled in [true, false] {
+            let text = format!(r#"output "DP-1" {{ hdr {{ linear-blending {enabled}; }}; }}"#);
+            let config = crate::Config::parse_mem(&text).unwrap();
+            assert_eq!(
+                config.outputs.0[0].hdr.as_ref().unwrap().linear_blending,
+                enabled
+            );
+        }
+        let invalid = r#"output "DP-1" { hdr { linear-blending "true"; }; }"#;
+        assert!(crate::Config::parse_mem(invalid).is_err());
     }
 
     #[test]

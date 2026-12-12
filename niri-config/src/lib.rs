@@ -1240,6 +1240,7 @@ mod tests {
                             Hdr {
                                 mode: On,
                                 signal: Hdr10,
+                                linear_blending: false,
                                 reference_luminance: Some(
                                     FloatOrInt(
                                         203.0,

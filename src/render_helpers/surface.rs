@@ -2,7 +2,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::utils::{import_surface, RendererSurfaceStateUserData};
-use smithay::backend::renderer::{ImportAll, Renderer, Texture as _};
+use smithay::backend::renderer::{ImportAll, ImportMem, Renderer, Texture as _};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Scale, Transform};
 use smithay::wayland::color::management::ColorManagementSurfaceCachedState;
@@ -68,7 +68,11 @@ pub fn render_snapshot_from_surface_tree<R: NiriRenderer>(
                     return;
                 }
 
-                let data = data.lock().unwrap();
+                let mut data = data.lock().unwrap();
+                if let Err(err) = data.import_single_pixel(renderer) {
+                    warn!("error importing single-pixel snapshot: {err}");
+                    return;
+                }
                 let Some(texture) = data.texture(renderer.context_id()) else {
                     return;
                 };
@@ -168,7 +172,7 @@ pub fn push_elements_from_surface_tree<R>(
     kind: Kind,
     push: &mut dyn FnMut(BlendSurfaceRenderElement<R>),
 ) where
-    R: Renderer + ImportAll,
+    R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + 'static,
 {
     let _span = tracy_client::span!("push_elements_from_surface_tree");
@@ -207,6 +211,13 @@ pub fn push_elements_from_surface_tree<R>(
 
                 if has_view {
                     let content = surface_color(states);
+                    if content != ContentColor::default() {
+                        // A solid draw only has the compositor's SDR color transform.
+                        if let Err(err) = data.lock().unwrap().import_single_pixel(renderer) {
+                            warn!("error importing color-managed single pixel: {err}");
+                            return;
+                        }
+                    }
 
                     match WaylandSurfaceRenderElement::from_surface(
                         renderer, surface, states, location, alpha, kind,
@@ -231,7 +242,7 @@ mod tests {
     use smithay::backend::egl::native::EGLSurfacelessDisplay;
     use smithay::backend::egl::{EGLContext, EGLDisplay};
     use smithay::backend::renderer::gles::GlesRenderer;
-    use smithay::backend::renderer::{ExportMem as _, ImportMem as _};
+    use smithay::backend::renderer::ExportMem as _;
     use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
     use smithay::reexports::wayland_server::{self, Resource};
     use smithay::utils::Rectangle;
