@@ -430,6 +430,8 @@ struct Surface {
     color_retries: ColorRetries,
     /// A wake or VRR change on an otherwise idle output still needs a real flip.
     submission_retry: SubmissionRetry,
+    /// A failed VRR test is specific to the requested policy and staged connector state.
+    vrr_failure: Option<VrrFailure>,
     /// NVIDIA's HDMI VSIF property permits a bounded neutral/clear recovery.
     vsif_recovery_supported: bool,
     hdr_vsif_recovery: HdrVsifRecovery,
@@ -462,8 +464,8 @@ struct Surface {
     was_direct_scanout: Option<bool>,
     /// Render state of the last frame successfully submitted to DRM, for on-demand diagnostics.
     last_frame_status: Option<FrameRenderStatus>,
-    /// Last lock state reconciled with the output's refresh policy.
-    was_locked: bool,
+    /// Re-check the policy after a reset even if the lock state didn't change.
+    was_locked: Option<bool>,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
     pending_gamma_change: Option<Option<Vec<u16>>>,
@@ -482,22 +484,76 @@ struct Surface {
     sequence_delta_plot_name: tracy_client::PlotName,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VrrFailure {
+    enabled: bool,
+    color: ConnectorColorState,
+    remaining: u8,
+}
+
+impl VrrFailure {
+    fn next(
+        previous: Option<Self>,
+        enabled: bool,
+        color: ConnectorColorState,
+        temporary: bool,
+    ) -> Self {
+        let remaining = if temporary {
+            previous
+                .filter(|f| f.enabled == enabled && f.color == color)
+                .map_or(3, |f| f.remaining.saturating_sub(1))
+        } else {
+            0
+        };
+        Self {
+            enabled,
+            color,
+            remaining,
+        }
+    }
+
+    fn can_retry(self, enabled: bool, color: ConnectorColorState) -> bool {
+        self.enabled != enabled || self.color != color || self.remaining > 0
+    }
+}
+
 impl Surface {
+    fn retry_vrr(&self) -> bool {
+        self.vrr_failure.is_some_and(|failure| {
+            failure.can_retry(failure.enabled, self.compositor.pending_color_state())
+        })
+    }
+
     /// Select the retry history through Smithay's effective VRR state. A failed request
     /// must leave the previous history active. A successful change needs a frame even
     /// on an idle desktop, since use_vrr() may only have staged a DRM property.
     fn update_vrr(&mut self, enabled: bool) -> bool {
         let previous = self.compositor.vrr_enabled();
         if enabled == previous {
+            self.vrr_failure = None;
+            return false;
+        }
+        let color = self.compositor.pending_color_state();
+        if self
+            .vrr_failure
+            .is_some_and(|f| !f.can_retry(enabled, color))
+        {
             return false;
         }
         if let Err(err) = self.compositor.use_vrr(enabled) {
+            self.vrr_failure = Some(VrrFailure::next(
+                self.vrr_failure,
+                enabled,
+                color,
+                temporary_color_state_error(&err),
+            ));
             warn!(
                 connector = self.name.connector,
                 enabled, "error updating VRR: {err:?}"
             );
             return false;
         }
+        self.vrr_failure = None;
         let changed = previous != self.compositor.vrr_enabled();
         if changed {
             self.submission_retry.arm();
@@ -978,6 +1034,8 @@ impl Tty {
                     // initial tests during the scan. Smithay may still hold an older frame.
                     for surface in device.surfaces.values_mut() {
                         surface.color_retries.reset();
+                        surface.vrr_failure = None;
+                        surface.was_locked = None;
                         surface.submission_retry.arm();
                         surface.hdr_vsif_recovery.config_changed();
                     }
@@ -1730,7 +1788,9 @@ impl Tty {
             Err(err) => warn!("error querying plane color pipelines: {err:?}"),
         }
 
-        // Try to enable VRR if requested.
+        // Try to enable VRR if requested. Retry a busy initial test once the
+        // compositor and the actual scanout buffer are available.
+        let mut retry_initial_vrr = false;
         match surface.vrr_supported(connector.handle()) {
             Ok(VrrSupport::Supported | VrrSupport::RequiresModeset) => {
                 // Even if on-demand, we still disable it until later checks.
@@ -1738,6 +1798,7 @@ impl Tty {
                 let word = if vrr { "enabling" } else { "disabling" };
 
                 if let Err(err) = surface.use_vrr(vrr) {
+                    retry_initial_vrr = temporary_drm_error(&err);
                     warn!("error {} VRR: {err:?}", word);
                 }
             }
@@ -2165,6 +2226,7 @@ impl Tty {
             ll_dv_bpc,
             color_retries: ColorRetries::default(),
             submission_retry: SubmissionRetry::armed(),
+            vrr_failure: None,
             vsif_recovery_supported,
             hdr_vsif_recovery: HdrVsifRecovery::default(),
             color_update_deferred: false,
@@ -2179,7 +2241,7 @@ impl Tty {
             dmabuf_feedback,
             was_direct_scanout: None,
             last_frame_status: None,
-            was_locked: niri.is_locked(),
+            was_locked: (!retry_initial_vrr).then(|| niri.is_locked()),
             gamma_props,
             pending_gamma_change: None,
             post_blend_unsupported_logged: false,
@@ -2484,7 +2546,7 @@ impl Tty {
         // successful DRM commit may publish the associated output color description.
         publish_committed_frame(&output, surface);
         redraw_needed |= advance_vsif_recovery(surface);
-        redraw_needed |= surface.color_update_deferred;
+        redraw_needed |= surface.color_update_deferred || surface.retry_vrr();
 
         // A gamma change deferred by the post-blend encode offload can go through once the
         // compositor has committed a frame resetting the gamma LUT.
@@ -2558,7 +2620,9 @@ impl Tty {
                     .get(&state.crtc)
             })
             .is_some_and(|surface| {
-                surface.hdr_vsif_recovery.in_progress() || surface.color_update_deferred
+                surface.hdr_vsif_recovery.in_progress()
+                    || surface.color_update_deferred
+                    || surface.retry_vrr()
             });
         if output_state.unfinished_animations_remain || color_redraw {
             niri.queue_redraw(&output);
@@ -2743,7 +2807,7 @@ impl Tty {
         let span = tracy_client::span!("Tty::render");
 
         let mut rv = RenderResult::Skipped;
-        self.refresh_lock_vrr(niri, output);
+        self.refresh_vrr(niri, output);
         let render_node = self.render_node_for_output(output);
 
         let tty_state: &TtyOutputState = output.user_data().get().unwrap();
@@ -3589,6 +3653,8 @@ impl Tty {
 
                     surface.hdr_vsif_recovery.device_reset();
                     surface.color_retries.reset();
+                    surface.vrr_failure = None;
+                    surface.was_locked = None;
                     surface.submission_retry.arm();
                     surface.last_frame_status = None;
                     surface.last_blend = None;
@@ -3604,30 +3670,41 @@ impl Tty {
 
         let locked = niri.is_locked();
         let output_state = niri.output_state.get_mut(output).unwrap();
+        let demand_changed = output_state.on_demand_vrr_enabled != enable_vrr;
         output_state.on_demand_vrr_enabled = enable_vrr;
         let enable_vrr = enable_vrr && !locked;
-        if output_state.frame_clock.vrr() == enable_vrr {
+        if !demand_changed && output_state.frame_clock.vrr() == enable_vrr {
             return;
         }
         for (&node, device) in self.devices.iter_mut() {
             for (&crtc, surface) in device.surfaces.iter_mut() {
                 let tty_state: &TtyOutputState = output.user_data().get().unwrap();
                 if tty_state.node == node && tty_state.crtc == crtc {
+                    // Cancelling a request, even without a DRM change, ends its retry budget.
+                    if demand_changed {
+                        surface.vrr_failure = None;
+                    }
+                    // Retry an identical failure only at the start of a later frame.
+                    if surface.vrr_failure.is_some_and(|f| f.enabled == enable_vrr) {
+                        return;
+                    }
                     let changed = surface.update_vrr(enable_vrr);
                     output_state
                         .frame_clock
                         .set_vrr(surface.compositor.vrr_enabled());
-                    if changed {
+                    if changed || surface.retry_vrr() {
                         niri.queue_redraw(output);
                     }
-                    self.refresh_ipc_outputs(niri);
+                    if changed {
+                        self.refresh_ipc_outputs(niri);
+                    }
                     return;
                 }
             }
         }
     }
 
-    fn refresh_lock_vrr(&mut self, niri: &mut Niri, output: &Output) {
+    fn refresh_vrr(&mut self, niri: &mut Niri, output: &Output) {
         let locked = niri.is_locked();
         let tty_state: &TtyOutputState = output.user_data().get().unwrap();
         let Some(device) = self.devices.get_mut(&tty_state.node) else {
@@ -3639,10 +3716,10 @@ impl Tty {
         let Some(surface) = device.surfaces.get_mut(&tty_state.crtc) else {
             return;
         };
-        if surface.was_locked == locked {
+        if surface.was_locked == Some(locked) && !surface.retry_vrr() {
             return;
         }
-        surface.was_locked = locked;
+        surface.was_locked = Some(locked);
 
         let output_state = niri.output_state.get_mut(output).unwrap();
         let config = self.config.borrow();
@@ -3654,14 +3731,13 @@ impl Tty {
         // Lock surfaces often update very infrequently. Keep them at fixed refresh to
         // avoid VRR brightness flicker, then restore the configured policy on unlock.
         // Stage this before rendering so even the first lock frame uses the new policy.
-        if surface.compositor.vrr_enabled() == enabled {
+        if !surface.update_vrr(enabled) {
             return;
         }
         debug!(
             connector = surface.name.connector,
-            locked, enabled, "updating VRR for session lock"
+            locked, enabled, "updated VRR policy"
         );
-        surface.update_vrr(enabled);
         output_state
             .frame_clock
             .set_vrr(surface.compositor.vrr_enabled());
@@ -3837,6 +3913,7 @@ impl Tty {
                 let color_changed = surface.color_config != color_config;
                 if color_changed {
                     surface.color_config = color_config;
+                    surface.vrr_failure = None;
                     surface.color_retries.reset();
                     surface.hdr_vsif_recovery.config_changed();
                 }
@@ -3861,6 +3938,7 @@ impl Tty {
 
                 let vrr = effective_vrr(&config, output_state.on_demand_vrr_enabled, locked);
                 if !change_mode && !color_changed && vrr_enabled == vrr {
+                    surface.vrr_failure = None;
                     continue;
                 }
 
@@ -3894,7 +3972,7 @@ impl Tty {
                     );
                     if let Err(err) = surface.compositor.use_mode(mode) {
                         warn!("error changing mode: {err:?}");
-                        if vrr_changed || color_changed {
+                        if vrr_changed || color_changed || surface.retry_vrr() {
                             niri.queue_redraw(&output);
                         }
                         continue;
@@ -3905,6 +3983,11 @@ impl Tty {
                         surface.hdr_vsif_recovery.config_changed();
                     }
                     surface.submission_retry.arm();
+                    // The first test was against the previous mode. An accepted mode
+                    // change provides a new opportunity for the requested VRR policy.
+                    if surface.vrr_failure.take().is_some() {
+                        surface.update_vrr(vrr);
+                    }
 
                     let wl_mode = Mode::from(mode);
                     output.change_current_state(Some(wl_mode), None, None, None);
@@ -3914,7 +3997,7 @@ impl Tty {
                         surface.compositor.vrr_enabled(),
                     );
                     niri.output_resized(&output);
-                } else if vrr_changed || color_changed {
+                } else if vrr_changed || color_changed || surface.retry_vrr() {
                     niri.queue_redraw(&output);
                 }
             }
@@ -7256,6 +7339,29 @@ mod tests {
                 Reason::ColorTransformUnsupported,
             ]
         );
+    }
+
+    #[test]
+    fn vrr_test_failures_retry_only_when_useful() {
+        use super::VrrFailure;
+        let sdr = Default::default();
+        let hdr = hdr_connector_color_state(
+            Some(display_hdr_metadata(&EdidHdrInfo::default())),
+            super::HdrSignal::Hdr10,
+            None,
+            None,
+        );
+        let mut failure = VrrFailure::next(None, true, sdr, true);
+        for _ in 0..3 {
+            assert!(failure.can_retry(true, sdr));
+            failure = VrrFailure::next(Some(failure), true, sdr, true);
+        }
+        assert!(!failure.can_retry(true, sdr));
+        assert!(failure.can_retry(false, sdr));
+        assert!(failure.can_retry(true, hdr));
+        let rejected = VrrFailure::next(None, true, hdr, false);
+        assert!(!rejected.can_retry(true, hdr));
+        assert!(rejected.can_retry(true, sdr));
     }
 
     #[test]
