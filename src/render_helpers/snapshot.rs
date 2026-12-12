@@ -5,12 +5,15 @@ use smithay::backend::renderer::element::{Element, Kind, RenderElement};
 use smithay::backend::renderer::ErasedContextId;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
-use super::blend::ContentColor;
+use super::blend::{self, ContentColor};
+use super::linear::HdrCapture;
 use super::offscreen::{AnimationTexture, OffscreenBuffer};
-use super::texture::UniversalTextureRenderElement;
+use super::texture::{
+    needs_portable_textures, TextureRenderElement, UniversalTextureRenderElement,
+};
 use super::ToRenderElement;
 use crate::backend::tty_renderer::TtyOffscreen;
-use crate::render_helpers::renderer::{FrameColor, NiriCaptureRenderer};
+use crate::render_helpers::renderer::{Encoding, FrameColor, NiriCaptureRenderer, NiriRenderer};
 use crate::render_helpers::texture::TextureBuffer;
 use crate::render_helpers::{RenderCtx, RenderTarget};
 
@@ -18,7 +21,131 @@ use crate::render_helpers::{RenderCtx, RenderTarget};
 /// recomposed from their frozen, independently color-managed source buffers.
 pub type SnapshotTexture = OnceCell<SnapshotCache>;
 
-type BakedTexture = (TextureBuffer<TtyOffscreen>, Rectangle<i32, Physical>);
+/// Unmapping happens outside the normal output render. Select its committed scene
+/// space before preparing Xray and nested animations, then restore the caller's state.
+pub(crate) struct UnmapRenderer<'a, R: NiriRenderer> {
+    pub renderer: &'a mut R,
+    previous: FrameColor,
+}
+
+impl<'a, R: NiriRenderer> UnmapRenderer<'a, R> {
+    pub fn new(renderer: &'a mut R, hdr: Option<HdrCapture>) -> Option<Self> {
+        let color = hdr.map_or_else(FrameColor::default, |hdr| {
+            FrameColor::output(
+                Some((hdr.reference_luminance, hdr.peak_luminance)),
+                hdr.linear_blending,
+            )
+        });
+        Self::with_color(renderer, color)
+    }
+
+    fn with_color(renderer: &'a mut R, color: FrameColor) -> Option<Self> {
+        let previous = FrameColor::for_renderer(renderer);
+        let guard = Self { renderer, previous };
+        blend::set_color(guard.renderer, color).then_some(guard)
+    }
+}
+
+impl<R: NiriRenderer> Drop for UnmapRenderer<'_, R> {
+    fn drop(&mut self) {
+        blend::set_color(self.renderer, self.previous);
+    }
+}
+
+#[derive(Debug)]
+pub struct BakedTexture {
+    pub(crate) buffer: TextureBuffer<TtyOffscreen>,
+    pub(crate) geo: Rectangle<i32, Physical>,
+    color: FrameColor,
+    portable_pq: Option<Box<(ErasedContextId, TextureBuffer<TtyOffscreen>)>>,
+}
+
+impl BakedTexture {
+    /// Reuse the original migration backing across the whole closing animation.
+    pub(crate) fn take(cell: SnapshotTexture) -> Option<Box<Self>> {
+        match cell.into_inner()? {
+            SnapshotCache::Baked(texture) => texture,
+            SnapshotCache::Lazy(_) => None,
+        }
+    }
+
+    fn make_portable<R: NiriCaptureRenderer>(&mut self, renderer: &mut R) -> anyhow::Result<()>
+    where
+        UniversalTextureRenderElement: RenderElement<R>,
+    {
+        if self.color.encoding != Encoding::Linear || !needs_portable_textures(renderer) {
+            return self.buffer.make_portable(renderer);
+        }
+
+        // Some destination GPUs only accept UNORM uploads. Preserve values above 100 nits
+        // by encoding the already composited scene once for migration. Keep the original
+        // linear texture locally and read back only the portable version.
+        let pq = FrameColor {
+            encoding: Encoding::Pq,
+            ..self.color
+        };
+        let source = renderer.context_id().map::<TtyOffscreen>().erased();
+        let guard = UnmapRenderer::with_color(renderer, pq)
+            .ok_or_else(|| anyhow::anyhow!("missing PQ encoder for closing snapshot"))?;
+        let scale = self.buffer.texture_scale();
+        let element = UniversalTextureRenderElement(TextureRenderElement::from_texture_buffer(
+            self.buffer
+                .clone()
+                .with_content_color(self.color.for_draw(pq).unwrap()),
+            Point::default(),
+            1.,
+            None,
+            None,
+            Kind::Unspecified,
+        ));
+        let (elem, _sync, _) =
+            OffscreenBuffer::default().render(guard.renderer, scale, &[element])?;
+        let mut buffer = TextureBuffer::from_texture(
+            guard.renderer,
+            elem.texture().texture.clone(),
+            scale,
+            Transform::Normal,
+            Vec::new(),
+        );
+        buffer.make_portable(guard.renderer)?;
+        self.portable_pq = Some(Box::new((source, buffer)));
+        Ok(())
+    }
+
+    fn source(&self, renderer: &impl NiriRenderer) -> (&TextureBuffer<TtyOffscreen>, FrameColor) {
+        if let Some((source, buffer)) = self.portable_pq.as_deref() {
+            if *source != renderer.context_id().map::<TtyOffscreen>().erased() {
+                return (
+                    buffer,
+                    FrameColor {
+                        encoding: Encoding::Pq,
+                        ..self.color
+                    },
+                );
+            }
+        }
+        (&self.buffer, self.color)
+    }
+
+    pub(crate) fn animation_texture(
+        &self,
+        renderer: &mut impl NiriRenderer,
+    ) -> anyhow::Result<AnimationTexture> {
+        let (buffer, color) = self.source(renderer);
+        Ok(AnimationTexture {
+            texture: buffer.texture_for_renderer(renderer)?,
+            color,
+        })
+    }
+
+    pub(crate) fn for_draw(&self, renderer: &mut impl NiriRenderer) -> TextureBuffer<TtyOffscreen> {
+        let (buffer, color) = self.source(renderer);
+        match color.for_draw(FrameColor::for_renderer(renderer)) {
+            Some(content) => buffer.clone().with_content_color(content),
+            None => buffer.clone().for_copy(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum SnapshotCache {
@@ -38,15 +165,26 @@ pub struct RenderedSnapshot {
 pub fn baked_texture<R: NiriCaptureRenderer>(
     renderer: &mut R,
     scale: Scale<f64>,
-    texture: Option<(TtyOffscreen, Rectangle<i32, Physical>)>,
-) -> SnapshotTexture {
-    OnceCell::from(SnapshotCache::Baked(texture.map(|(texture, geo)| {
-        let mut buffer =
+    texture: Option<(AnimationTexture, Rectangle<i32, Physical>)>,
+) -> SnapshotTexture
+where
+    UniversalTextureRenderElement: RenderElement<R>,
+{
+    OnceCell::from(SnapshotCache::Baked(texture.and_then(|(image, geo)| {
+        let AnimationTexture { texture, color } = image;
+        let buffer =
             TextureBuffer::from_texture(renderer, texture, scale, Transform::Normal, Vec::new());
-        if let Err(err) = buffer.make_portable(renderer) {
+        let mut baked = BakedTexture {
+            buffer,
+            geo,
+            color,
+            portable_pq: None,
+        };
+        if let Err(err) = baked.make_portable(renderer) {
             warn!("error preserving snapshot for another GPU: {err:#}");
+            return None;
         }
-        Box::new((buffer, geo))
+        Some(Box::new(baked))
     })))
 }
 
@@ -99,12 +237,12 @@ where
 {
     let cache = match cell.get_or_init(|| SnapshotCache::Lazy(Box::default())) {
         SnapshotCache::Baked(texture) => {
-            let (buffer, geo) = texture.as_deref()?;
-            let texture = buffer
-                .texture_for_renderer(renderer)
+            let baked = texture.as_deref()?;
+            let image = baked
+                .animation_texture(renderer)
                 .map_err(|err| warn!("error importing snapshot on another GPU: {err:#}"))
                 .ok()?;
-            return Some((texture.into(), *geo));
+            return Some((image, baked.geo));
         }
         SnapshotCache::Lazy(cache) => &cache[target as usize],
     };

@@ -10,35 +10,33 @@ use smithay::backend::renderer::element::utils::{
 use smithay::backend::renderer::element::{Kind, RenderElement};
 use smithay::backend::renderer::gles::Uniform;
 use smithay::backend::renderer::Texture;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
 use super::tile::TileRenderSnapshot;
 use crate::animation::Animation;
-use crate::backend::tty_renderer::TtyOffscreen;
 use crate::niri_render_elements;
 use crate::render_helpers::renderer::{NiriCaptureRenderer, NiriRenderer};
 use crate::render_helpers::shader_element::ShaderRenderElement;
 use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
-use crate::render_helpers::texture::{
-    TextureBuffer, TextureRenderElement, UniversalTextureRenderElement,
-};
+use crate::render_helpers::snapshot::BakedTexture;
+use crate::render_helpers::texture::{TextureRenderElement, UniversalTextureRenderElement};
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::transaction::TransactionBlocker;
 
 #[derive(Debug)]
 pub struct ClosingWindow {
     /// Contents of the window.
-    buffer: TextureBuffer<TtyOffscreen>,
+    buffer: Box<BakedTexture>,
 
     /// Contents that are not blocked out, but the background is blocked out.
     ///
     /// If `None` then the background doesn't have any blocked-out surfaces, and normal `buffer`
     /// can be used instead.
-    buffer_with_blocked_out_bg: Option<TextureBuffer<TtyOffscreen>>,
+    buffer_with_blocked_out_bg: Option<Box<BakedTexture>>,
 
     /// Blocked-out contents of the window.
-    blocked_out_buffer: TextureBuffer<TtyOffscreen>,
+    blocked_out_buffer: Option<Box<BakedTexture>>,
 
     /// Where the window should be blocked out from.
     block_out_from: Option<BlockOutFrom>,
@@ -48,15 +46,6 @@ pub struct ClosingWindow {
 
     /// Position in the workspace.
     pos: Point<f64, Logical>,
-
-    /// How much the texture should be offset.
-    buffer_offset: Point<f64, Logical>,
-
-    /// How much the texture with blocked-out bg should be offset.
-    buffer_with_blocked_out_bg_offset: Point<f64, Logical>,
-
-    /// How much the blocked-out texture should be offset.
-    blocked_out_buffer_offset: Point<f64, Logical>,
 
     /// The closing animation.
     anim_state: AnimationState,
@@ -97,9 +86,9 @@ impl AnimationState {
 
 impl ClosingWindow {
     pub fn new<R>(
-        renderer: &mut R,
+        _renderer: &mut R,
         snapshot: TileRenderSnapshot,
-        scale: Scale<f64>,
+        _scale: Scale<f64>,
         geo_size: Size<f64, Logical>,
         pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
@@ -112,39 +101,24 @@ impl ClosingWindow {
     {
         let _span = tracy_client::span!("ClosingWindow::new");
 
-        let (texture, geo) = snapshot
-            .contents_texture(renderer, scale)
-            .context("error rendering contents")?;
-        let mut buffer =
-            TextureBuffer::from_texture(renderer, texture, scale, Transform::Normal, Vec::new());
-        buffer.make_portable(renderer)?;
-        let buffer_offset = geo.loc.to_f64().to_logical(scale);
-
-        let (buffer_with_blocked_out_bg, buffer_with_blocked_out_bg_offset) =
-            if snapshot.contents_with_blocked_out_bg.is_some() {
-                let (texture, geo) = snapshot
-                    .contents_with_blocked_out_bg_texture(renderer, scale)
-                    .context("error rendering contents with blocked-out bg")?;
-                let mut buffer = TextureBuffer::from_texture(
-                    renderer,
-                    texture,
-                    scale,
-                    Transform::Normal,
-                    Vec::new(),
-                );
-                buffer.make_portable(renderer)?;
-                (Some(buffer), geo.loc.to_f64().to_logical(scale))
-            } else {
-                (None, Point::default())
-            };
-
-        let (texture, geo) = snapshot
-            .blocked_out_texture(renderer, scale)
-            .context("error rendering blocked-out contents")?;
-        let mut blocked_out_buffer =
-            TextureBuffer::from_texture(renderer, texture, scale, Transform::Normal, Vec::new());
-        blocked_out_buffer.make_portable(renderer)?;
-        let blocked_out_buffer_offset = geo.loc.to_f64().to_logical(scale);
+        let buffer = BakedTexture::take(snapshot.texture).context("missing closing snapshot")?;
+        // A missing protected variant must never fall back to the unmasked window.
+        let buffer_with_blocked_out_bg = if snapshot.contents_with_blocked_out_bg.is_some() {
+            Some(
+                BakedTexture::take(snapshot.texture_with_blocked_out_bg)
+                    .context("missing closing snapshot with blocked-out background")?,
+            )
+        } else {
+            None
+        };
+        let blocked_out_buffer = if snapshot.block_out_from.is_some() {
+            Some(
+                BakedTexture::take(snapshot.blocked_out_texture)
+                    .context("missing blocked-out closing snapshot")?,
+            )
+        } else {
+            None
+        };
 
         Ok(Self {
             buffer,
@@ -153,9 +127,6 @@ impl ClosingWindow {
             block_out_from: snapshot.block_out_from,
             geo_size,
             pos,
-            buffer_offset,
-            buffer_with_blocked_out_bg_offset,
-            blocked_out_buffer_offset,
             anim_state: AnimationState::new(blocker, anim),
             random_seed: fastrand::f32(),
         })
@@ -186,21 +157,22 @@ impl ClosingWindow {
         view_rect: Rectangle<f64, Logical>,
         scale: Scale<f64>,
     ) -> ClosingWindowRenderElement {
-        let (buffer, offset) = if ctx.target.should_block_out(self.block_out_from) {
-            (&self.blocked_out_buffer, self.blocked_out_buffer_offset)
-        } else if ctx.target != RenderTarget::Output && self.buffer_with_blocked_out_bg.is_some() {
-            (
-                self.buffer_with_blocked_out_bg.as_ref().unwrap(),
-                self.buffer_with_blocked_out_bg_offset,
-            )
+        let snapshot = if ctx.target.should_block_out(self.block_out_from) {
+            self.blocked_out_buffer.as_ref().unwrap()
+        } else if ctx.target != RenderTarget::Output {
+            self.buffer_with_blocked_out_bg
+                .as_ref()
+                .unwrap_or(&self.buffer)
         } else {
-            (&self.buffer, self.buffer_offset)
+            &self.buffer
         };
+        let tex_scale = snapshot.buffer.texture_scale();
+        let offset = snapshot.geo.loc.to_f64().to_logical(tex_scale);
 
         let anim = match &self.anim_state {
             AnimationState::Waiting { .. } => {
                 let elem = TextureRenderElement::from_texture_buffer(
-                    buffer.clone(),
+                    snapshot.for_draw(ctx.renderer),
                     Point::from((0., 0.)),
                     1.,
                     None,
@@ -245,16 +217,15 @@ impl ClosingWindow {
             let input_to_geo = Mat3::from_scale(area_size / geo_size)
                 * Mat3::from_translation((area_loc - geo_loc) / area_size);
 
-            let tex_scale = self.buffer.texture_scale();
             let tex_scale = Vec2::new(tex_scale.x as f32, tex_scale.y as f32);
             let tex_loc = Vec2::new(offset.x as f32, offset.y as f32);
-            let tex_size = self.buffer.texture().size();
+            let tex_size = snapshot.buffer.texture().size();
             let tex_size = Vec2::new(tex_size.w as f32, tex_size.h as f32) / tex_scale;
 
             let geo_to_tex =
                 Mat3::from_translation(-tex_loc / tex_size) * Mat3::from_scale(geo_size / tex_size);
 
-            let texture = buffer.texture_for_renderer(ctx.renderer);
+            let texture = snapshot.animation_texture(ctx.renderer);
             if let Ok(texture) = texture {
                 return ShaderRenderElement::new(
                     ProgramType::Close,
@@ -279,7 +250,7 @@ impl ClosingWindow {
         }
 
         let elem = TextureRenderElement::from_texture_buffer(
-            buffer.clone(),
+            snapshot.for_draw(ctx.renderer),
             Point::from((0., 0.)),
             1. - clamped_progress as f32,
             None,

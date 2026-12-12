@@ -2455,7 +2455,14 @@ impl State {
         // elements, so they need to be updated.
         self.niri.update_xray_render_elements(output);
 
+        let hdr = output.and_then(|output| hdr_capture_blend(output).ok());
         crate::with_output_renderer_any!(self.backend, output, |renderer| {
+            let Some(snapshot) = crate::render_helpers::snapshot::UnmapRenderer::new(renderer, hdr)
+            else {
+                warn!("cannot capture closing window without the output color shader");
+                return;
+            };
+            let renderer = &mut *snapshot.renderer;
             if let Some(output) = output {
                 let mut ctx = RenderCtx {
                     target: RenderTarget::Output,

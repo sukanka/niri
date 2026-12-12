@@ -404,6 +404,263 @@ fn scene_window_close_draws_gles() {
     }
 }
 
+/// Sample a highlight, a midtone and a half-transparent highlight over black
+/// after the final output encode. The last patch distinguishes linear and PQ blending.
+fn close_patches(
+    f: &mut Fixture,
+    target: RenderTarget,
+    reference: Option<f64>,
+    linear: bool,
+) -> [u32; 3] {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    use smithay::backend::renderer::{Bind as _, Color32F, ExportMem as _, Offscreen as _};
+    use smithay::utils::Transform;
+
+    use crate::render_helpers::linear::OutputComposition;
+
+    let output = f.niri_output(1);
+    let size = output.current_mode().unwrap().size;
+    f.niri().update_render_elements(Some(&output));
+    let state = f.niri_state();
+    let renderer = state.backend.headless().renderer().unwrap();
+    let mut composition = OutputComposition::default();
+    composition.prepare(renderer, size, reference.map(|r| (r, 1500.)), linear, None);
+    assert_eq!(composition.linear(), linear);
+    let elements = state.niri.render_to_vec(
+        RenderCtx {
+            renderer,
+            target,
+            xray: None,
+        },
+        &output,
+        false,
+    );
+
+    let mut tracker = OutputDamageTracker::new(size, 1., Transform::Normal);
+    let mut texture: GlesTexture = renderer
+        .create_buffer(Fourcc::Abgr2101010, (size.w, size.h).into())
+        .unwrap();
+    let mut fb = renderer.bind(&mut texture).unwrap();
+    composition
+        .render(
+            &mut tracker,
+            renderer,
+            &mut fb,
+            0,
+            &elements,
+            Color32F::BLACK,
+        )
+        .unwrap()
+        .sync
+        .wait()
+        .unwrap();
+    composition.finish(renderer);
+    let mapping = renderer
+        .copy_framebuffer(&fb, Rectangle::from_size(fb.size()), Fourcc::Abgr2101010)
+        .unwrap();
+    let bytes = renderer.map_texture(&mapping).unwrap();
+    let patches = [size.w / 6, size.w / 2, 5 * size.w / 6].map(|x| {
+        let i = ((size.h / 2 * size.w + x) * 4) as usize;
+        u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()) & 1023
+    });
+    gpu::check_gl_error(renderer).unwrap();
+    patches
+}
+
+#[test]
+fn scene_window_close_preserves_committed_hdr_and_capture_privacy_gles() {
+    use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
+        Primaries, RenderIntent, TransferFunction,
+    };
+    use smithay::wayland::color::management::ImageDescription;
+    use wayland_client::protocol::wl_shm;
+
+    use crate::backend::{FrameColor, OutputColorState};
+
+    for (linear, custom) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut config = Config::parse_mem(
+            r#"
+            hotkey-overlay { skip-at-startup; }
+            window-rule { block-out-from "screencast"; }
+            animations { window-close { duration-ms 1000; curve "linear"; }; }
+        "#,
+        )
+        .unwrap();
+        if custom {
+            config.animations.window_close.custom_shader = Some(CUSTOM_CLOSE_SHADER.into());
+        }
+        let Some(mut f) = set_up(config) else { return };
+        let output = f.niri_output(1);
+        let (id, surface) = add_window(&mut f);
+        change_fullscreen(&mut f, id, &surface, true);
+        settle(&mut f);
+        let tf = if linear {
+            TransferFunction::Hlg
+        } else {
+            TransferFunction::St2084Pq
+        };
+        f.client(id).create_and_attach_hdr_description(
+            &surface,
+            tf,
+            Primaries::Bt2020,
+            RenderIntent::Perceptual,
+        );
+        let (bright, mid) = if linear { (225, 110) } else { (177, 100) };
+        let pixels: Vec<_> = [(bright, 255), (mid, 255), (bright / 2, 128)]
+            .into_iter()
+            .flat_map(|(v, a)| [v, v, v, a].repeat(4))
+            .collect();
+        let window = f.client(id).window(&surface);
+        window.attach_shm_pixels(12, 1, wl_shm::Format::Argb8888, &pixels);
+        window.commit();
+        f.double_roundtrip(id);
+        settle(&mut f);
+        OutputColorState::set_committed_frame(
+            &output,
+            FrameColor {
+                description: ImageDescription {
+                    luminances: Some((0, 10000, 250)),
+                    mastering_luminance: Some((0, 1500)),
+                    ..ImageDescription::WINDOWS_BT2100
+                },
+                signal: None,
+                peak_override: None,
+                linear_blending: linear,
+            },
+        );
+
+        let live = close_patches(&mut f, RenderTarget::Output, Some(250.), linear);
+        let other = close_patches(&mut f, RenderTarget::Output, Some(100.), !linear);
+        assert!(
+            live[0] > 650 && live[1] < 500 && (live[2] > 500) == linear,
+            "unexpected live {tf:?} patches {live:?}"
+        );
+        let renderer = f.niri_state().backend.headless().renderer().unwrap();
+        blend::set_sdr_capture_blend(renderer, 133.);
+        let window = f.client(id).window(&surface);
+        window.attach_null();
+        window.commit();
+        f.double_roundtrip(id);
+        {
+            use smithay::backend::allocator::Fourcc;
+            use smithay::backend::renderer::{Bind as _, Frame as _, Offscreen as _};
+            use smithay::utils::Transform;
+
+            // The unmap hook temporarily changed a non-default SDR capture state.
+            let renderer = f.niri_state().backend.headless().renderer().unwrap();
+            let mut tex: GlesTexture = renderer
+                .create_buffer(Fourcc::Abgr8888, (1, 1).into())
+                .unwrap();
+            let mut fb = renderer.bind(&mut tex).unwrap();
+            let frame = renderer
+                .render(&mut fb, (1, 1).into(), Transform::Normal)
+                .unwrap();
+            assert!(!blend::FrameBlendState::is_hdr_frame(&frame));
+            assert_eq!(blend::FrameBlendState::ref_lum_scale(&frame), 0.0133);
+            frame.finish().unwrap().wait().unwrap();
+        }
+        set_time(&mut f, Duration::ZERO);
+        for (reference, mode, expected) in [(250., linear, live), (100., !linear, other)] {
+            let frozen = close_patches(&mut f, RenderTarget::Output, Some(reference), mode);
+            // A flattened backdrop keeps its original blend. Only the opaque patches
+            // can match a live recomposition in the other output's blend space.
+            let count = if mode == linear { 3 } else { 2 };
+            assert!(
+                frozen
+                    .into_iter()
+                    .zip(expected)
+                    .take(count)
+                    .all(|(a, b)| a.abs_diff(b) <= 3),
+                "{tf:?}, custom={custom}, linear={mode}: {frozen:?} vs {expected:?}"
+            );
+        }
+        let shared = close_patches(&mut f, RenderTarget::ScreenCapture, None, false);
+        assert!(
+            shared[0] > 1010 && (100..800).contains(&shared[1]),
+            "{tf:?}: {shared:?}"
+        );
+        assert_eq!(
+            close_patches(&mut f, RenderTarget::Screencast, None, false),
+            [0, 0, 0]
+        );
+    }
+}
+
+#[test]
+fn closing_linear_snapshot_preserves_highlights_on_another_renderer() {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::utils::Transform;
+
+    use crate::render_helpers::linear::HdrCapture;
+    use crate::render_helpers::render_to_vec;
+    use crate::render_helpers::snapshot::{baked_texture, BakedTexture, UnmapRenderer};
+    use crate::render_helpers::texture::{
+        set_texture_portability, TextureRenderElement, UniversalTextureRenderElement,
+    };
+
+    let Some(mut source) = gpu::gles_renderer() else {
+        return;
+    };
+    let Some(mut destination) = gpu::vulkan_renderer() else {
+        return;
+    };
+    set_texture_portability(&mut source, true);
+    let scale = Scale::from(1.);
+    let white = SolidColorBuffer::new((4., 4.), [1.; 4]);
+    let white = SolidColorRenderElement::from_buffer(&white, (0., 0.), 1., Kind::Unspecified);
+    let hdr = HdrCapture {
+        reference_luminance: 250.,
+        peak_luminance: 1000.,
+        linear_blending: true,
+        target_primaries: None,
+    };
+    let baked = {
+        let guard = UnmapRenderer::new(&mut source, Some(hdr)).unwrap();
+        let (element, _, _) = OffscreenBuffer::default()
+            .render(guard.renderer, scale, &[white.clone()])
+            .unwrap();
+        let image = (element.texture().clone(), element.geometry(scale));
+        BakedTexture::take(baked_texture(guard.renderer, scale, Some(image))).unwrap()
+    };
+    drop(source);
+    blend::set_frame_blend_vulkan(&mut destination, Some((250., 1000.)));
+    let element = UniversalTextureRenderElement(TextureRenderElement::from_texture_buffer(
+        baked.for_draw(&mut destination),
+        (0., 0.),
+        1.,
+        None,
+        None,
+        Kind::Unspecified,
+    ));
+    let expected = render_to_vec(
+        &mut destination,
+        (4, 4).into(),
+        scale,
+        Transform::Normal,
+        Fourcc::Abgr8888,
+        std::iter::once(white),
+    )
+    .unwrap();
+    let actual = render_to_vec(
+        &mut destination,
+        (4, 4).into(),
+        scale,
+        Transform::Normal,
+        Fourcc::Abgr8888,
+        std::iter::once(element),
+    )
+    .unwrap();
+    assert!(expected[0] > 145);
+    assert!(
+        actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.abs_diff(*b) <= 1),
+        "{actual:?} vs {expected:?}"
+    );
+}
+
 /// Renders the window resize animation, with and without a custom shader.
 #[test]
 fn scene_window_resize_draws_gles() {

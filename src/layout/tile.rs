@@ -4,9 +4,8 @@ use std::rc::Rc;
 use niri_config::utils::MergeWith as _;
 use niri_config::{Color, CornerRadius, GradientInterpolation};
 use niri_ipc::WindowLayout;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Kind, RenderElement};
-use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 
 use super::focus_ring::{FocusRing, FocusRingRenderElement};
 use super::opening_window::{OpenAnimation, OpeningWindowRenderElement};
@@ -1509,14 +1508,9 @@ impl<W: LayoutElement> Tile<W> {
         // right away: render elements borrow the renderer's lifetime on the TTY backend, so they
         // cannot be stored in the snapshot.
         let bake = |renderer: &mut R, elements: &[TileRenderElement<R>]| {
-            match crate::render_helpers::render_to_encompassing_texture(
-                renderer,
-                scale,
-                Transform::Normal,
-                Fourcc::Abgr8888,
-                elements,
-            ) {
-                Ok((texture, _sync_point, geo)) => Some((texture, geo)),
+            // Use the same blend space and precision as opening and resize animations.
+            match OffscreenBuffer::default().render(renderer, scale, elements) {
+                Ok((elem, _sync, _)) => Some((elem.texture().clone(), elem.geometry(scale))),
                 Err(err) => {
                     warn!("error rendering tile snapshot contents to texture: {err:?}");
                     None
@@ -1594,19 +1588,22 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
-        // A bit of a hack to render blocked out as for screencast, but I think it's fine here.
+        // Only allocate a separate masked texture when the window can be blocked.
+        let block_out_from = self.window.rules().block_out_from;
         let mut blocked_out_contents = Vec::new();
-        self.render(
-            RenderCtx {
-                target: RenderTarget::Screencast,
-                renderer,
-                xray: xray.as_deref(),
-            },
-            Point::from((0., 0.)),
-            xray_pos,
-            false,
-            &mut |elem| blocked_out_contents.push(elem),
-        );
+        if block_out_from.is_some() {
+            self.render(
+                RenderCtx {
+                    target: RenderTarget::Screencast,
+                    renderer,
+                    xray: xray.as_deref(),
+                },
+                Point::from((0., 0.)),
+                xray_pos,
+                false,
+                &mut |elem| blocked_out_contents.push(elem),
+            );
+        }
 
         // Put everything back to normal.
         if let Some(xray) = &mut xray {
@@ -1620,13 +1617,14 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         let texture = bake(renderer, &contents);
-        let blocked_out_texture = bake(renderer, &blocked_out_contents);
+        let blocked_out_texture =
+            block_out_from.and_then(|_| bake(renderer, &blocked_out_contents));
 
         RenderSnapshot {
             contents: Vec::new(),
             contents_with_blocked_out_bg: contents_with_blocked_out_bg.as_ref().map(|_| Vec::new()),
             blocked_out_contents: Vec::new(),
-            block_out_from: self.window.rules().block_out_from,
+            block_out_from,
             size: self.animated_tile_size(),
             texture: baked_texture(renderer, scale, texture),
             texture_with_blocked_out_bg: contents_with_blocked_out_bg
