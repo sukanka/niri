@@ -2676,8 +2676,8 @@ impl Tty {
             return Some(output);
         }
 
-        // A failed render returns Skipped, which clears a queued redraw in Niri::render.
-        // Keep transition retries here so cleanup also progresses on a static desktop.
+        // A failed render clears a queued redraw in Niri::redraw. Keep transition
+        // retries here so cleanup also progresses on a static desktop.
         let color_redraw = output
             .user_data()
             .get::<TtyOutputState>()
@@ -2987,6 +2987,7 @@ impl Tty {
                 // need a timer even when the desktop has no other damage.
                 if surface.color_update_deferred {
                     queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+                    return RenderResult::Retry;
                 }
                 return rv;
             }
@@ -3052,6 +3053,7 @@ impl Tty {
                 if surface.submission_retry.retry_render() {
                     surface.color_update_deferred = true;
                     queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+                    return RenderResult::Retry;
                 }
                 return rv;
             }
@@ -3422,6 +3424,10 @@ impl Tty {
         surface.color_update_deferred |= linear && !surface.composition.linear();
         queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
 
+        // The timer alone only guarantees frame callbacks, not another submission.
+        if surface.color_update_deferred || surface.hdr_vsif_recovery.in_progress() {
+            return RenderResult::Retry;
+        }
         rv
     }
 

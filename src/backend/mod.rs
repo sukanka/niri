@@ -201,6 +201,8 @@ pub enum RenderResult {
     Submitted,
     /// Rendering succeeded, but there was no damage.
     NoDamage,
+    /// No frame was submitted, but the backend scheduled a retry.
+    Retry,
     /// The frame was not rendered and submitted, due to an error or otherwise.
     Skipped,
 }

@@ -646,7 +646,10 @@ pub enum LockState {
         confirmation: SessionLocker,
         deadline_token: RegistrationToken,
     },
-    Locking(SessionLocker),
+    Locking {
+        confirmation: SessionLocker,
+        deadline_token: RegistrationToken,
+    },
     Locked(ExtSessionLockV1),
 }
 
@@ -3819,8 +3822,8 @@ impl Niri {
 
         self.layout.add_output(output.clone(), layout_config);
 
-        let lock_render_state = if self.is_locked() {
-            // We haven't rendered anything yet so it's as good as locked.
+        // During Locking, even newly connected outputs must first be secured.
+        let lock_render_state = if matches!(self.lock_state, LockState::Locked(_)) {
             LockRenderState::Locked
         } else {
             LockRenderState::Unlocked
@@ -3901,28 +3904,9 @@ impl Niri {
             )
             .unwrap();
 
-        match mem::take(&mut self.lock_state) {
-            LockState::Locking(confirmation) => {
-                // We're locking and an output was removed, check if the requirements are now met.
-                let all_locked = self
-                    .output_state
-                    .values()
-                    .all(|state| state.lock_render_state == LockRenderState::Locked);
-
-                if all_locked {
-                    let lock = confirmation.ext_session_lock().clone();
-                    confirmation.lock();
-                    self.lock_state = LockState::Locked(lock);
-                } else {
-                    // Still waiting.
-                    self.lock_state = LockState::Locking(confirmation);
-                }
-            }
-            lock_state => {
-                self.lock_state = lock_state;
-                self.maybe_continue_to_locking();
-            }
-        }
+        // The removed output might have been the last one we were waiting for.
+        self.maybe_continue_to_locking();
+        self.maybe_finish_locking();
 
         if self.screenshot_ui.close() {
             self.cursor_manager
@@ -3994,6 +3978,11 @@ impl Niri {
 
         self.monitors_active = false;
         backend.set_monitors_active(self, false);
+        if matches!(self.lock_state, LockState::Locking { .. }) {
+            // A successful clear discarded any pending flip or retry timer. Recheck
+            // each output through the normal blanking path, including failed clears.
+            self.queue_redraw_all();
+        }
     }
 
     pub fn activate_monitors(&mut self, backend: &mut Backend) {
@@ -5771,10 +5760,8 @@ impl Niri {
                 .record_render_duration(get_monotonic_time().saturating_sub(render_started));
         }
 
-        let is_locked = self.is_locked();
-        let state = self.output_state.get_mut(output).unwrap();
-
-        if res == RenderResult::Skipped {
+        if matches!(res, RenderResult::Skipped | RenderResult::Retry) {
+            let state = self.output_state.get_mut(output).unwrap();
             // Update the redraw state on failed render.
             state.redraw_state = if let RedrawState::WaitingForEstimatedVBlank(token)
             | RedrawState::WaitingForEstimatedVBlankAndQueued(token) =
@@ -5791,40 +5778,7 @@ impl Niri {
             && backend
                 .tty_checked()
                 .is_none_or(|tty| tty.output_is_cleared(output));
-        if res != RenderResult::Skipped || blanked {
-            state.lock_render_state = if is_locked {
-                LockRenderState::Locked
-            } else {
-                LockRenderState::Unlocked
-            };
-        }
-
-        // If we're in process of locking the session, check if the requirements were met.
-        match mem::take(&mut self.lock_state) {
-            LockState::Locking(confirmation) => {
-                if state.lock_render_state == LockRenderState::Unlocked {
-                    // We needed to render a locked frame on this output but failed.
-                    self.unlock();
-                } else {
-                    // Check if all outputs are now locked.
-                    let all_locked = self
-                        .output_state
-                        .values()
-                        .all(|state| state.lock_render_state == LockRenderState::Locked);
-
-                    if all_locked {
-                        // All outputs are locked, report success.
-                        let lock = confirmation.ext_session_lock().clone();
-                        confirmation.lock();
-                        self.lock_state = LockState::Locked(lock);
-                    } else {
-                        // Still waiting for other outputs.
-                        self.lock_state = LockState::Locking(confirmation);
-                    }
-                }
-            }
-            lock_state => self.lock_state = lock_state,
-        }
+        self.update_lock_after_redraw(output, res, blanked);
 
         self.refresh_on_demand_vrr(backend, output);
 
@@ -7697,7 +7651,7 @@ impl Niri {
     pub fn is_locked(&self) -> bool {
         match self.lock_state {
             LockState::Unlocked | LockState::WaitingForSurfaces { .. } => false,
-            LockState::Locking(_) | LockState::Locked(_) => true,
+            LockState::Locking { .. } | LockState::Locked(_) => true,
         }
     }
 
@@ -7705,7 +7659,7 @@ impl Niri {
         // Check if another client is in the process of locking.
         if matches!(
             self.lock_state,
-            LockState::WaitingForSurfaces { .. } | LockState::Locking(_)
+            LockState::WaitingForSurfaces { .. } | LockState::Locking { .. }
         ) {
             info!("refusing lock as another client is currently locking");
             return;
@@ -7805,8 +7759,22 @@ impl Niri {
                     confirmation.lock();
                     self.lock_state = LockState::Locked(lock);
                 } else {
-                    // There are outputs which we need to redraw before locking.
-                    self.lock_state = LockState::Locking(confirmation);
+                    // Bound the whole attempt, even if a retry or page flip never arrives.
+                    let timer = Timer::from_duration(Duration::from_secs(5));
+                    let deadline_token = self
+                        .event_loop
+                        .insert_source(timer, |_, _, state| {
+                            if matches!(state.niri.lock_state, LockState::Locking { .. }) {
+                                warn!("timed out waiting for lock frames");
+                                state.niri.unlock();
+                            }
+                            TimeoutAction::Drop
+                        })
+                        .unwrap();
+                    self.lock_state = LockState::Locking {
+                        confirmation,
+                        deadline_token,
+                    };
                     self.queue_redraw_all();
                 }
             }
@@ -7817,15 +7785,56 @@ impl Niri {
         }
     }
 
+    fn update_lock_after_redraw(&mut self, output: &Output, res: RenderResult, blanked: bool) {
+        if !matches!(self.lock_state, LockState::Locking { .. }) {
+            return;
+        }
+        let state = self.output_state.get_mut(output).unwrap();
+        if state.lock_render_state == LockRenderState::Locked {
+            return;
+        }
+        match res {
+            RenderResult::Retry => return,
+            RenderResult::Skipped if !blanked => return self.unlock(),
+            _ => state.lock_render_state = LockRenderState::Locked,
+        }
+        self.maybe_finish_locking();
+    }
+
+    fn maybe_finish_locking(&mut self) {
+        if !matches!(self.lock_state, LockState::Locking { .. })
+            || self
+                .output_state
+                .values()
+                .any(|state| state.lock_render_state == LockRenderState::Unlocked)
+        {
+            return;
+        }
+        let LockState::Locking {
+            confirmation,
+            deadline_token,
+        } = mem::take(&mut self.lock_state)
+        else {
+            unreachable!();
+        };
+        self.event_loop.remove(deadline_token);
+        let lock = confirmation.ext_session_lock().clone();
+        confirmation.lock();
+        self.lock_state = LockState::Locked(lock);
+    }
+
     pub fn unlock(&mut self) {
         info!("unlocking session");
 
         let prev = mem::take(&mut self.lock_state);
-        if let LockState::WaitingForSurfaces { deadline_token, .. } = prev {
+        if let LockState::WaitingForSurfaces { deadline_token, .. }
+        | LockState::Locking { deadline_token, .. } = prev
+        {
             self.event_loop.remove(deadline_token);
         }
 
         for output_state in self.output_state.values_mut() {
+            output_state.lock_render_state = LockRenderState::Unlocked;
             output_state.lock_surface = None;
         }
         self.queue_redraw_all();
@@ -7917,7 +7926,7 @@ impl Niri {
                 return;
             }
             LockState::WaitingForSurfaces { confirmation, .. } => confirmation.ext_session_lock(),
-            LockState::Locking(confirmation) => confirmation.ext_session_lock(),
+            LockState::Locking { confirmation, .. } => confirmation.ext_session_lock(),
             LockState::Locked(lock) => lock,
         };
 
@@ -8629,6 +8638,71 @@ fn compose_screenshot(
     }
 
     out
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use crate::tests::Fixture;
+
+    fn begin_lock(f: &mut Fixture) {
+        let id = f.add_client();
+        let client = f.client(id);
+        let manager = client.state.session_lock_manager.as_ref().unwrap();
+        manager.lock(&client.qh, ());
+        f.roundtrip(id);
+        assert!(matches!(
+            f.niri().lock_state,
+            LockState::WaitingForSurfaces { .. }
+        ));
+        // Exercise the fallback lock background without sleeping for the surface deadline.
+        f.niri().continue_to_locking();
+    }
+
+    #[test]
+    fn lock_retry_waits_for_all_outputs_and_aborts_on_permanent_failure() {
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        f.add_output(2, (100, 100));
+        let first = f.niri_output(1);
+        let second = f.niri_output(2);
+        begin_lock(&mut f);
+        let niri = f.niri();
+        niri.update_lock_after_redraw(&first, RenderResult::Submitted, false);
+        niri.update_lock_after_redraw(&second, RenderResult::Retry, false);
+        assert!(matches!(niri.lock_state, LockState::Locking { .. }));
+        assert!(niri.output_state[&second].lock_render_state == LockRenderState::Unlocked);
+
+        niri.update_lock_after_redraw(&second, RenderResult::Skipped, false);
+        assert!(matches!(niri.lock_state, LockState::Unlocked));
+        assert!(niri.output_state[&first].lock_render_state == LockRenderState::Unlocked);
+    }
+
+    #[test]
+    fn lock_retry_can_finish_by_blanking_or_disconnect() {
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        f.add_output(2, (100, 100));
+        let first = f.niri_output(1);
+        let second = f.niri_output(2);
+        begin_lock(&mut f);
+        let niri = f.niri();
+        niri.update_lock_after_redraw(&first, RenderResult::Retry, false);
+        niri.update_lock_after_redraw(&second, RenderResult::Retry, false);
+        niri.update_lock_after_redraw(&first, RenderResult::Skipped, true);
+        assert!(matches!(niri.lock_state, LockState::Locking { .. }));
+        niri.remove_output(&second);
+        assert!(matches!(niri.lock_state, LockState::Locked(_)));
+    }
+
+    #[test]
+    fn headless_lock_does_not_wait_for_vblank() {
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        begin_lock(&mut f);
+        f.niri_state().refresh_and_flush_clients();
+        assert!(matches!(f.niri().lock_state, LockState::Locked(_)));
+    }
 }
 
 #[cfg(test)]
