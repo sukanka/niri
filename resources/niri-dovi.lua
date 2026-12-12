@@ -10,6 +10,9 @@ local sdr = {
 }
 
 local active = true
+-- A script loaded during playback may have missed file-loaded and playback-restart.
+local waiting_for_vo = mp.get_property_native("seeking") == true
+
 -- nil means the next frame's colors aren't available yet. An explicit non-DV
 -- transfer such as HLG can clear the hint without waiting for missing data.
 local function content()
@@ -18,18 +21,22 @@ local function content()
 
     -- A PQ render target can contain SDR. Track profiles describe the container.
     local input = mp.get_property_native("video-params")
-    if not input then return end
+    if not input or not input.gamma then return end
     if sdr[input.gamma] then return "sdr" end
+
+    -- mpv can retain the previous file's VO parameters through file-loaded,
+    -- even after it starts reporting the new decoder's dimensions and colors.
+    if waiting_for_vo then return end
     local filtered = mp.get_property_native("video-out-params")
-    if not filtered then return end
+    if not filtered or not filtered.gamma then return end
     if sdr[filtered.gamma] then return "sdr" end
 
-    -- Filters can strip the RPU, leaving just the HDR10 base layer.
-    if input.colormatrix == "dolbyvision" and filtered.colormatrix == "dolbyvision" then
-        return "dolby-vision"
+    -- A paired enhancement track can add the RPU after the HDR10 base layer
+    -- was decoded. A filter can also strip it before the frame reaches the VO.
+    if input.gamma == "pq" and filtered.gamma == "pq" then
+        if filtered.colormatrix == "dolbyvision" then return "dolby-vision" end
+        return "hdr10"
     end
-    if not input.gamma or not filtered.gamma then return end
-    if input.gamma == "pq" and filtered.gamma == "pq" then return "hdr10" end
     return "auto"
 end
 
@@ -183,10 +190,12 @@ end
 mp.register_event("start-file", reset)
 mp.register_event("file-loaded", function()
     active = true
+    waiting_for_vo = true
     changed()
 end)
 mp.register_event("playback-restart", function()
     if not active then return end
+    waiting_for_vo = false
     -- Wake a failed lookup once without renewing its retry budget on every seek.
     if target and target.failures > 0 and not target.restarted and not running
         and target.hint == content() then

@@ -1,5 +1,37 @@
 -- Offline: lua resources/test_niri_dovi.lua (also works with LuaJIT).
-local script = (arg[0]:match(".*/") or "") .. "niri-dovi.lua"
+-- With mpv: mpv --no-config --vo=null --ao=null --script=resources/test_niri_dovi.lua clip.mkv
+local script = (debug.getinfo(1, "S").source:match("^@(.*/)") or "") .. "niri-dovi.lua"
+
+local function load_script(player, utils)
+    local modules = {mp = player, ["mp.utils"] = utils}
+    assert(loadfile(script, "t", {
+        require = function(name) return assert(modules[name]) end,
+        os = {getenv = function(key) assert(key == "NIRI_SOCKET"); return "mock" end},
+        string = string, table = table, type = type, ipairs = ipairs, pairs = pairs,
+    }))()
+end
+
+-- Exercise real properties, events and timers without contacting a compositor.
+if mp then
+    local utils = require "mp.utils"
+    local windows = utils.format_json({{pid = mp.get_property_number("pid"), id = 17}})
+    local function execute(cmd)
+        assert(cmd.name == "subprocess" and cmd.args[1] == "niri")
+        if cmd.args[4] == "windows" then return {status = 0, stdout = windows} end
+        assert(cmd.args[4] == "set-window-hdr-content" and cmd.args[6] == "17")
+        print("hint " .. cmd.args[7])
+        return {status = 0}
+    end
+    load_script(setmetatable({
+        command_native = execute,
+        command_native_async = function(cmd, fn)
+            return mp.add_timeout(0, function() fn(true, execute(cmd)) end)
+        end,
+        abort_async_command = function(timer) timer:kill() end,
+    }, {__index = mp}), utils)
+    return
+end
+
 local dv = {colormatrix = "dolbyvision", gamma = "pq"}
 local hdr = {colormatrix = "bt.2020-ncl", gamma = "pq"}
 local sdr = {colormatrix = "bt.709", gamma = "bt.1886"}
@@ -110,13 +142,12 @@ local function player()
         p.events.shutdown()
     end
 
-    -- Give the script only mocks, even if the test runs inside a niri session.
-    local modules = {mp = mp, ["mp.utils"] = utils}
-    assert(loadfile(script, "t", {
-        require = function(name) return assert(modules[name]) end,
-        os = {getenv = function(key) assert(key == "NIRI_SOCKET"); return "mock" end},
-        string = string, table = table, type = type, ipairs = ipairs, pairs = pairs,
-    }))()
+    function p.loaded()
+        p.events["file-loaded"]()
+        p.events["playback-restart"]()
+    end
+
+    load_script(mp, utils)
     return p
 end
 
@@ -128,7 +159,7 @@ p.video(dv, hdr)
 p.expect("dolby-vision hdr10")
 p.video(hdr)
 p.expect("dolby-vision hdr10")
-p.video(hdr, dv)
+p.video({colormatrix = "bt.2020-ncl", gamma = "pq", ["scene-max-r"] = 1783, ["max-pq-y"] = 0.79})
 p.expect("dolby-vision hdr10")
 p.video(sdr)
 p.expect("dolby-vision hdr10 sdr")
@@ -138,6 +169,17 @@ p.video({gamma = "hlg"})
 p.expect("dolby-vision hdr10 sdr auto")
 p.video(nil)
 p.expect("dolby-vision hdr10 sdr auto")
+
+-- mpv can inherit the RPU from a separate enhancement track after decoding
+-- the HDR10 base layer. The selected base track has no DV profile in this case.
+p = player()
+p.props["current-tracks/video/dolby-vision-profile"] = nil
+p.video(hdr, dv)
+p.expect("dolby-vision")
+p.video(hdr, hdr) -- stripping DV also prevents inheritance from the enhancement track
+p.expect("dolby-vision hdr10")
+p.video(hdr, {colormatrix = "dolbyvision", gamma = "hlg"})
+p.expect("dolby-vision hdr10 auto")
 
 p = player()
 p.props["current-tracks/video/dolby-vision-profile"] = nil
@@ -190,7 +232,7 @@ for _, list in ipairs({
     -- A new file gets a fresh budget even if it has the same content type.
     p.events["start-file"]()
     p.windows = {own}
-    p.events["file-loaded"]()
+    p.loaded()
     p.expect("dolby-vision")
 end
 
@@ -269,11 +311,47 @@ for _, case in ipairs({
     p.expect("dolby-vision", 0.75)
     p.events["start-file"]()
     p.video(case[1])
-    p.events["file-loaded"]()
+    p.loaded()
     p.expect("dolby-vision", 0.14)
     p.expect(case[2], 0.02)
     p.expect(case[2])
 end
+
+-- file-loaded may only provide dimensions while the VO retains the last clip.
+-- Even a decoded PQ input can precede the new output during buffering.
+p = player()
+p.video(sdr)
+p.expect("sdr")
+p.events.on_unload()
+p.events["end-file"]()
+p.events["start-file"]()
+p.expect("sdr auto", 1.1)
+p.video({w = 256, h = 144}, sdr)
+p.events["file-loaded"]()
+p.expect("sdr auto", 0.3)
+p.video(dv, sdr)
+p.expect("sdr auto", 0.3)
+p.video(dv)
+p.events["playback-restart"]()
+p.expect("sdr auto dolby-vision")
+
+-- An old DV output paired with the next HDR10 input looks like dual-track DV.
+p.events.on_unload()
+p.events["start-file"]()
+p.video(hdr, dv)
+p.events["file-loaded"]()
+p.expect("sdr auto dolby-vision auto", 0.81)
+p.video(hdr)
+p.events["playback-restart"]()
+p.expect("sdr auto dolby-vision auto hdr10")
+
+-- A restart without input color tags cannot make a retained SDR output current.
+p = player()
+p.video({w = 256, h = 144}, sdr)
+p.loaded()
+p.expect("")
+p.video(sdr, dv)
+p.expect("sdr")
 
 -- Unload, end and start without usable video share one grace period.
 p = playing_dv()
@@ -303,7 +381,7 @@ p.events["end-file"]()
 p.expect("dolby-vision", 0.81)
 p.windows = {own}
 p.video(hdr)
-p.events["file-loaded"]()
+p.loaded()
 p.expect("dolby-vision hdr10")
 
 -- An obsolete lookup must not set a hint. Late properties cannot revive a file.
@@ -313,7 +391,7 @@ p.step()
 p.events["end-file"]()
 p.video(sdr)
 p.expect("")
-p.events["file-loaded"]()
+p.loaded()
 p.expect("sdr")
 p.events.on_unload()
 p.events["end-file"]()
@@ -325,7 +403,7 @@ p.video(dv)
 p.step()
 p.step()
 p.events["start-file"]()
-p.events["file-loaded"]()
+p.loaded()
 p.expect("dolby-vision")
 p.events["end-file"]()
 p.shutdown() -- shutdown cannot wait for the grace timer
@@ -404,12 +482,12 @@ assert(p.step() and p.queries == 2)
 p.windows, p.target = {replacement, {pid = 43, id = 17}}, "18"
 p.property("display-names", {"HDMI-A-1"})
 p.video(hdr)
-p.events["file-loaded"]()
+p.loaded()
 p.expect("dolby-vision hdr10")
 
 p = playing_dv()
 p.events["start-file"]()
 p.windows, p.target = {replacement}, "18"
-p.events["file-loaded"]()
+p.loaded()
 p.expect("dolby-vision dolby-vision")
 print("niri-dovi offline tests passed")
