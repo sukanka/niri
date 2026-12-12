@@ -337,18 +337,16 @@ output "HDMI-A-1" {
 
 <sup>Since: next release</sup>
 
-Set the maximum bits per channel (BPC) for this output.
-
-You *do not* need to set this option normally.
-It influences the encoding of the display signal on the wire and *is not* directly related to the color bitness or framebuffer format.
-
-Setting `max-bpc` to a low value may help if you hit a bandwidth issue (can't set a monitor configuration that works on other compositor).
-Otherwise, you're advised to leave it unset (keeping a default, usually high value) and let the GPU driver figure things out automatically.
-
+Set the maximum bits per channel for a connector that exposes the DRM `max bpc` property.
 Valid values are `6`, `8`, `10`, `12`, `14`, `16`.
+Usually you can leave this unset. Lowering the limit may help if a display mode needs too much bandwidth.
+
+With [`hdr`](#hdr) configured, niri requests a limit of at least 10, even while the output is in SDR.
+Niri clamps the limit to the connector's supported range.
+The driver can use fewer bits. Setting `max-bpc 12` neither selects a 12-bit framebuffer nor forces a 12-bit HDMI link.
 
 ```kdl
-// Set 8 max-bpc on HDMI-A-1 to lower the bandwidth.
+// Limit the link to 8 bits per channel on an SDR output.
 output "HDMI-A-1" {
     max-bpc 8
 }
@@ -359,135 +357,140 @@ output "HDMI-A-1" {
 <sup>Since: next release</sup>
 
 > [!CAUTION]
-> HDR support is experimental. Niri color-manages composition of SDR and HDR content,
-> including windowed applications, effects, and the desktop. Output signalling and direct
-> scanout support depend on the GPU, display, and the required color transform.
+> HDR output is experimental and requires the TTY backend.
+> The display must advertise PQ in its EDID and the driver must expose `Colorspace` with `BT2020_RGB` and `HDR_OUTPUT_METADATA`.
 
-Opts this output into HDR. When present, niri:
-
-- advertises output color preferences through `wp-color-management-v1`, according to the
-  selected HDR mode, and uses the color descriptions supplied by applications;
-- requests a 10-bit (or wider) scanout buffer, and at least 10 `max-bpc`;
-- enables BT.2020 / PQ output while HDR is active, using HDR10 static metadata by default;
-- converts content into the output blend space, with tone mapping when needed.
-
-The `wp-color-management-v1` protocol itself is always advertised; without an `hdr` node, output
-preferences remain SDR. Adding or removing `hdr` at
-runtime (via a config reload) notifies clients of the changed preference — this also covers HDR
-outputs that are unplugged or disabled at login and enabled later. HDR signalling only works on the
-TTY backend, and requires a GPU/display that exposes the HDR connector properties (amdgpu, recent
-Intel, and nvidia do).
-
-The optional `mode` property controls when the output is in HDR:
-
-- `mode="auto"` (the default): the output stays SDR and switches into HDR while a fullscreen
-  application shows HDR content (passthrough). Applications are told to prefer HDR (PQ / BT.2020)
-  once they are the active fullscreen window, so clients that listen for preference changes (SDL3
-  games, mpv with `--target-colorspace-hint`) switch to HDR when they go fullscreen. Entering and
-  leaving HDR is a modeset (expect a brief blank). With HDR10, `HDR_OUTPUT_METADATA` is taken from the
-  application that engages HDR and kept until the output leaves HDR, even if other HDR content
-  becomes fullscreen in between.
-- `mode="on"`: requests HDR continuously. SDR content (the desktop, windowed applications) is
-  composited into the HDR blend space, windowed HDR content displays correctly alongside it, and
-  applications are told to prefer HDR upfront — use this for games that only probe HDR support once
-  at startup. With HDR10, `HDR_OUTPUT_METADATA` always describes the display itself (from its EDID) and
-  never changes with the content, so there is no modeset when entering or leaving fullscreen (on
-  nvidia with DisplayPort, any metadata change would be one).
-
-The optional `signal` child selects the HDR signalling format.
-Write `signal "ll-dv"` inside the `hdr` braces, without an equals sign.
-
-- `signal "hdr10"` (the default): sends HDR10 static metadata with the existing PQ / BT.2020 output.
-- `signal "ll-dv"`: requests experimental low-latency Dolby Vision (LLDV) signalling on HDMI.
-  This requires the NVIDIA `NV_HDMI_VSIF_METADATA` connector property and a version 2 Dolby Vision
-  EDID block advertising low-latency and 4:4:4 support, in addition to the HDR capabilities above.
-  If the required capabilities are missing or the driver rejects the configuration, niri falls
-  back to HDR10 and logs the reason. A rejected LLDV configuration is retried when output
-  configuration changes or the output is recreated. Temporary errors during a VT switch or when DRM is busy
-  do not disable LLDV. Changing only `signal` updates the connector state while preserving the
-  Wayland output and its layer surfaces. The display can still briefly blank during the modeset.
-
-The LLDV option uses the existing PQ / BT.2020 rendering pipeline. It is an experiment in output
-signalling; it does not implement Dolby Vision RPU processing, enhancement-layer decoding, or
-complete Dolby Vision image processing. A Dolby Vision message on the display confirms that the
-display recognized the signal, but does not establish that Dolby Vision content is rendered correctly.
-Applications remain responsible for decoding their content and providing an appropriate color
-description to niri.
-
-LLDV tone mapping currently uses the same HDR EDID luminance data and `peak-luminance` override as
-HDR10. The target luminance parsed from the Dolby Vision EDID block is logged for diagnostics;
-it does not yet replace the renderer's tone-mapping target.
-
-When the connector exposes `max-bpc`, LLDV requests at least the advertised 4:4:4 depth (10 or
-12 bits). If the property's range cannot accommodate it, niri falls back to HDR10. Without this
-property, link negotiation remains the driver's responsibility. An EDID declaration of 12-bit
-support and the DRM `max-bpc` value do not measure the actual HDMI wire bit depth. Selecting `ll-dv`
-does not by itself guarantee 12-bit output. The option does not change driver-wide bit-depth or
-quantization settings.
-
-While LLDV is active, all content, including the cursor, is composited into one PQ / BT.2020
-output buffer. Direct scanout, overlay planes, hardware cursor planes, and
-`scanout-post-blend-encode` are disabled for this experimental path.
-
-Use `niri msg render-status` to inspect the **committed** signal. It shows `HDR signal: HDR10` or
-`HDR signal: LLDV (experimental)`; `niri msg --json render-status` reports `hdr_signal` as `hdr10`
-or `ll-dv`. This reports the connector state accepted by DRM, not just the configuration request.
-It does not verify that the display received the intended HDMI encoding or that DV images are correct.
-
-If the driver rejects an HDR change, rendering and the Wayland output image description stay with
-the accepted state; a rejected request does not make the output HDR. Color changes are tested with
-the compositor's actual framebuffer format before being committed with a frame. Applications can
-still be told to prefer HDR content, including in `mode="auto"` before fullscreen content engages it.
-
-HDR10 does not categorically disable direct scanout or the hardware cursor. Fullscreen content can
-scan out when its required color transform is supported by a plane; otherwise niri composites it.
-The optional [`scanout-post-blend-encode`](./Configuration:-Debug-Options.md#scanout-post-blend-encode)
-path can also use the CRTC gamma LUT for a compatible fullscreen frame. Normal SDR cursors are
-converted into the output blend space for the cursor plane; unsupported cursor content falls back
-to composition.
-
-The optional `reference-luminance` child (in cd/m²) is the luminance that SDR white (full white in
-an SDR application) is displayed at while the output is in HDR. Defaults to 203 (the BT.2408
-reference); raise it if the SDR desktop looks too dim next to HDR content.
-
-The optional `peak-luminance` child (in cd/m²) overrides the display's peak luminance from its EDID.
-Only set it for displays whose EDID doesn't provide HDR luminance data, which is common on TVs:
-without it niri assumes a conservative 500 cd/m². Use the peak brightness from the display's
-specifications. The value is used to tone map content brighter than the display, in the HDR10
-`HDR_OUTPUT_METADATA` sent to the display (max luminance and MaxCLL), and in the luminances
-advertised to applications. Setting it on a display with correct EDID data only replaces that data.
-
-Screenshots and screencasts of HDR outputs are rendered into an SDR blend space with color
-conversion and tone mapping. They do not preserve the output's HDR signal.
+Add `hdr` to enable HDR on an output. Use `niri msg outputs` to find its name.
 
 ```kdl
-// Enable HDR on the internal display.
 output "eDP-1" {
-    hdr
+    hdr mode="auto"
 }
 
-// Games that only probe HDR at startup: advertise HDR upfront.
 output "DP-1" {
     hdr mode="on" {
         reference-luminance 203
-    }
-}
-
-// A TV whose EDID has no HDR luminance data.
-output "HDMI-A-1" {
-    hdr {
-        peak-luminance 800
-    }
-}
-
-// Experimental LLDV signalling on a supported NVIDIA HDMI connection.
-output "HDMI-A-1" {
-    hdr mode="on" {
-        reference-luminance 200
-        signal "ll-dv"
+        linear-blending true
     }
 }
 ```
+
+- `hdr mode="auto"` (or just `hdr`) keeps the desktop in SDR.
+  Niri tells the active fullscreen window to prefer HDR and switches the output to HDR only while that window supplies HDR content.
+  A surface or subsurface tagged with PQ, HLG or extended linear light can trigger the switch. Fullscreen alone won't do it.
+  The display may briefly go blank when entering or leaving HDR.
+- `hdr mode="on"` requests HDR continuously and tells applications to prefer HDR from the start.
+  Use it for windowed HDR or games that only check for HDR support at startup.
+
+Niri always advertises `wp-color-management-v1`. Without `hdr`, it tells applications to prefer SDR.
+Reloading the config updates these preferences. A preference can change before the driver accepts a new signal.
+
+Both modes use PQ and BT.2020 for HDR output. Niri converts SDR and HDR content to the output color space and tone maps it as needed.
+Niri accepts BT.2100 HLG input through `wp-color-management-v1`. It always composites HLG surfaces and converts them to PQ for HDR output.
+
+On supported outputs configured with `hdr`, niri tries 10-bit composition buffers and falls back to 8-bit if necessary.
+The default `signal "hdr10"` sends static HDR10 metadata.
+In `auto` mode, niri takes this metadata from the content that triggered HDR, limits it to the display's capabilities and keeps it until HDR ends.
+In `on` mode, the metadata describes the display and stays the same as windows come and go.
+
+#### `linear-blending`
+
+By default, `linear-blending` is `false` and niri blends HDR frames in PQ.
+Set `linear-blending true` inside `hdr` to blend the scene and its effects in linear BT.2020 on an FP16 buffer (RGBA16F).
+A value of 1.0 represents 100 nits (100 cd/m²). Niri encodes the result to PQ once, after blending.
+If the buffer is unavailable, niri logs a warning and uses PQ blending.
+If rendering fails, niri discards the incomplete frame and redraws in PQ.
+
+Normally, HDR10 allows direct scanout when the hardware can apply the required color transform.
+Linear blending and [LLDV](#low-latency-dolby-vision) each force composition of the whole frame, including the cursor.
+While either is active, niri disables direct scanout, overlay and cursor planes, and [`scanout-post-blend-encode`](./Configuration:-Debug-Options.md#scanout-post-blend-encode).
+
+#### Low-latency Dolby Vision
+
+Use the `signal` child to request experimental low-latency Dolby Vision (LLDV) signalling on HDMI.
+
+```kdl
+output "HDMI-A-1" {
+    hdr mode="on" {
+        signal "ll-dv"
+        linear-blending true
+    }
+}
+```
+
+`linear-blending` is optional for LLDV. To check the example in a standalone `hdr.kdl`, run `niri validate -c hdr.kdl`.
+This checks the config without testing the HDMI connection.
+
+In addition to the [HDR requirements](#hdr), LLDV needs all of the following.
+
+- An HDMI-A connection to a display whose Dolby Vision v2 EDID block advertises HDMI low latency and 10-bit or 12-bit RGB 4:4:4.
+- A 10-bit composition framebuffer, even for a 12-bit link request.
+- All three NVIDIA connector properties. `NV_HDMI_VSIF_METADATA` carries a vendor-specific InfoFrame (VSIF) in place of HDR10 metadata.
+  `NV_CONNECTOR_COLOR_FORMAT` must offer `RGB` and `NV_CONNECTOR_OUTPUT_BPC` must offer the selected depth (`10` or `12`).
+
+Niri requests RGB 4:4:4 at exactly 10 bpc when advertised, or 12 bpc on a display that only advertises 12-bit 4:4:4.
+The separate [`max-bpc`](#max-bpc) limit is optional. When present, niri raises it as needed, provided the connector's range allows the requested depth.
+Switching back to HDR10 or SDR clears the Dolby Vision InfoFrame and restores the original HDMI format and depth settings.
+Changing only `signal` preserves the Wayland output and its layer surfaces.
+
+If a requirement is missing or DRM rejects LLDV, niri tries HDR10. If that also fails, the last accepted state remains in effect.
+After a rejection, niri retries LLDV when `hdr` or `max-bpc` changes or the output is recreated.
+Temporary failures such as a busy DRM device or a VT switch don't disable LLDV.
+
+When LLDV and [linear blending](#linear-blending) are both active, niri uses the Dolby Vision EDID primaries and the target peak to limit the gamut just before PQ encoding.
+It leaves colors inside the target unchanged and moves colors outside it toward gray at the same luminance. The output stays in BT.2020.
+
+Niri skips this step if the primaries are missing, invalid or don't enclose the D65 white point. This alone doesn't disable LLDV.
+Niri advertises the target primaries to Wayland clients only after committing a frame that uses them.
+Switching to HDR10 or PQ blending clears the Dolby Vision target primaries and forces a redraw even if the peak stays the same.
+
+The player must decode the video, apply any Dolby Vision processing and describe the resulting pixels to niri.
+Niri neither processes nor forwards RPU metadata and doesn't decode enhancement layers.
+See [Checking Dolby Vision playback](./Development:-Developing-niri.md#checking-dolby-vision-playback).
+
+#### Luminance
+
+`reference-luminance` sets the brightness of SDR white in HDR. It defaults to 203 cd/m² (BT.2408).
+Raise it if the SDR desktop looks too dim.
+
+For HDR10, niri uses the luminance values from the static HDR block in the display's EDID. A missing peak defaults to 500 cd/m².
+For LLDV, niri uses the Dolby Vision target minimum and peak if both are valid.
+If either is invalid or the output falls back to HDR10, niri uses the static HDR values again.
+
+Set `peak-luminance` inside `hdr` to override the peak for either signal, for example `peak-luminance 800` for an 800 cd/m² TV.
+The override takes precedence over both EDID blocks. Niri uses the resulting peak for tone mapping and caps the frame-average luminance at that peak.
+The Wayland output description follows the last successfully committed frame, even if a later change fails.
+
+#### Checking HDR output
+
+```sh
+niri msg render-status
+niri msg --json render-status
+```
+
+Compare **Requested HDR signal** with **Committed HDR signal**. For example, a request for LLDV can result in HDR10.
+Check **HDR fallback** for the reason when available. In `auto` mode, SDR is expected until a fullscreen window supplies HDR content.
+
+For the [HDMI example](#low-latency-dolby-vision), check that the committed signal is **LLDV (experimental)** and both GPU linear blending lines say **yes**.
+This confirms linear composition, not whether the EDID primaries are valid.
+
+In JSON, `hdr_enabled` reports the current DRM state. `hdr_signal` is `hdr10` or `ll-dv` and is omitted for SDR or an unknown signal.
+When available, `hdr_details` includes the following fields.
+
+| Fields                                               | What to check                                                 |
+| ---------------------------------------------------- | ------------------------------------------------------------- |
+| `requested_signal`, `fallback_reason`                | What the config requested and why it may have failed          |
+| `linear_blending_requested`                          | Whether the current HDR config requests linear blending       |
+| `linear_blending_active`                             | Whether the submitted PQ frame used linear blending           |
+| `framebuffer_format`                                 | The compositor's buffer format, independent of direct scanout |
+| `reference_luminance`, `target_peak_luminance`       | The committed SDR white and tone mapping target in cd/m²      |
+| `edid_peak_luminance`, `dolby_vision_peak_luminance` | The peaks advertised by the two EDID blocks                   |
+| `hdmi_requested_format`, `hdmi_requested_bpc`        | The exact HDMI request accepted by DRM                        |
+
+The actual HDMI wire format and bit depth remain unknown. See [Rendering Status](./IPC.md#rendering-status) for per-frame diagnostics.
+
+Screenshots and screencasts default to SDR with tone mapping.
+For HDR capture, see [`screenshot-screen-hdr`](./Configuration:-Key-Bindings.md#screenshot-screen-hdr) and [HDR screencasts](./Screencasting.md#hdr-screencasts).
 
 ### `hot-corners`
 

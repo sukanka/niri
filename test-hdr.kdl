@@ -1,6 +1,6 @@
-// Throwaway niri config for testing HDR signalling on eDP-1.
-// Run from a spare VT:  ./target/debug/niri -c test-hdr.kdl
-// Quit with Mod(Super)+Shift+E. Open a terminal with Mod+Return.
+// From a spare VT, run ./target/debug/niri -c test-hdr.kdl
+// Mod+Return opens a terminal. Mod+Shift+E quits.
+// Check the output name with niri msg outputs and the signal with niri msg render-status.
 
 spawn-at-startup "alacritty"
 
@@ -10,22 +10,40 @@ layout {
 }
 
 output "eDP-1" {
-    // The `hdr` node ALLOWS HDR on this output. niri now only actually signals HDR
-    // (Colorspace=BT2020_RGB + PQ HDR_OUTPUT_METADATA) when a fullscreen client tags its
-    // surface as HDR via wp-color-management-v1 — e.g. mpv --vo=gpu-next on an HDR file.
-    // So the desktop stays normal SDR until such a client goes fullscreen.
-    // max-bpc 10 is implied by `hdr`; set explicitly here for clarity.
+    // Stay in SDR until the active fullscreen window supplies HDR content.
+    // Try mpv --vo=gpu-next --target-colorspace-hint=yes clip.mkv and press Mod+F.
+    // Change the mode to "on" to request HDR on the desktop too.
     max-bpc 10
-    hdr {
+    hdr mode="auto" {
         reference-luminance 203
+        // linear-blending true
     }
 }
 
+// Uncomment for a compatible NVIDIA HDMI output and Dolby Vision v2 display.
+// output "HDMI-A-1" {
+//     hdr mode="on" {
+//         signal "ll-dv"
+//         linear-blending true
+//     }
+// }
+
+// Start a fixed monitor cast only after HDR is active to test HDR negotiation.
+// debug {
+//     hdr-screencast
+// }
+
 binds {
-    Mod+Shift+E { quit skip-confirmation=true; }
-    Mod+Return { spawn "alacritty"; }
-    Mod+Q { close-window; }
-    // Toggle fullscreen on the focused window. HDR signalling only engages while the HDR client is
-    // fullscreen, so use this on the mpv window.
-    Mod+F { fullscreen-window; }
+    Mod+Shift+E {
+        quit skip-confirmation=true
+    }
+    Mod+Return {
+        spawn "alacritty"
+    }
+    Mod+Q {
+        close-window
+    }
+    Mod+F {
+        fullscreen-window
+    }
 }
