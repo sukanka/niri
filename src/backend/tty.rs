@@ -81,7 +81,10 @@ use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 
 use super::tty_renderer::TtyGpuManager;
-use super::{override_peak_luminance, IpcOutputMap, OutputColorState, OutputHdrCaps, RenderResult};
+use super::{
+    override_peak_luminance, FrameColor, IpcOutputMap, OutputColorState, OutputHdrCaps,
+    RenderResult,
+};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
 use crate::niri::{Niri, RedrawState, State};
@@ -158,7 +161,7 @@ type GbmDrmCompositor =
 struct FrameData {
     presentation_feedbacks: OutputPresentationFeedback,
     target_presentation_time: Duration,
-    color_description: ImageDescription,
+    color_description: FrameColor,
 }
 
 pub struct OutputDevice {
@@ -2667,7 +2670,7 @@ impl Tty {
         // The connector state is only *staged* here; smithay applies it inside its own commit
         // as a single atomic modeset together with mode, CRTC and plane state (committing
         // connector color properties standalone hangs some drivers, notably nvidia).
-        let (blend_hdr, blend_ll_dv, reference_luminance, edid_hdr) = {
+        let (blend_hdr, blend_ll_dv, reference_luminance, edid_hdr, peak_override) = {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
             let hdr_config = output_config.and_then(|o| o.hdr.clone());
@@ -2749,6 +2752,7 @@ impl Tty {
                 surface
                     .edid_hdr
                     .for_frame(staged, surface.dolby_vision, peak),
+                peak,
             )
         };
 
@@ -3016,7 +3020,23 @@ impl Tty {
                     let data = FrameData {
                         presentation_feedbacks,
                         target_presentation_time,
-                        color_description: niri.output_description_for_blend(output, blend_hdr),
+                        color_description: FrameColor {
+                            description: niri.output_description_for_frame(
+                                output,
+                                blend_hdr,
+                                Some((
+                                    edid_hdr.min_luminance,
+                                    edid_hdr.max_luminance,
+                                    edid_hdr.max_frame_avg_luminance,
+                                )),
+                            ),
+                            signal: blend_hdr.then_some(if blend_ll_dv {
+                                HdrSignal::LowLatencyDolbyVision
+                            } else {
+                                HdrSignal::Hdr10
+                            }),
+                            peak_override,
+                        },
                     };
                     let mut frame_status = FrameRenderStatus::new(is_direct_scanout, &res.states);
 
@@ -4745,7 +4765,7 @@ fn publish_committed_color_state(output: &Output, compositor: &GbmDrmCompositor)
     // queue_frame() may only defer the new frame while another is in flight. The pending
     // frame, unlike the queued one, has already passed the actual DRM commit.
     if let Some(frame) = compositor.pending_frame() {
-        OutputColorState::set_committed(output, frame.user_data.color_description);
+        OutputColorState::set_committed_frame(output, frame.user_data.color_description);
     }
 }
 

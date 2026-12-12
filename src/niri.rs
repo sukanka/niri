@@ -15,7 +15,7 @@ use anyhow::{bail, ensure, Context};
 use calloop::futures::Scheduler;
 use calloop::ping::make_ping;
 use niri_config::debug::PreviewRender;
-use niri_config::output::{HdrMode, MaxBpc, TearingMode};
+use niri_config::output::{Hdr, HdrMode, MaxBpc, TearingMode};
 use niri_config::{
     Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
     WorkspaceReference, Xkb,
@@ -35,6 +35,7 @@ use smithay::backend::renderer::element::{
     RenderElementStates,
 };
 use smithay::backend::renderer::sync::SyncPoint;
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::backend::renderer::Color32F;
 use smithay::desktop::utils::{
     bbox_from_surface_tree, output_update, send_dmabuf_feedback_surface_tree,
@@ -2627,9 +2628,9 @@ impl State {
 
 impl Niri {
     /// For fullscreen HDR passthrough: if `output` is showing a fullscreen window whose surface
-    /// carries an HDR (PQ / BT.2020) image description, returns that description. The TTY backend
-    /// uses this to decide whether to signal HDR on the connector in auto mode, and which metadata
-    /// to attach.
+    /// carries a visible HDR (PQ or extended linear) buffer, returns its description. The TTY
+    /// backend uses this to decide whether to signal HDR on the connector in auto mode, and which
+    /// metadata to attach.
     ///
     /// The whole surface tree is searched, not just the toplevel surface: winewayland (Proton)
     /// presents Vulkan content on a subsurface of the toplevel and attaches the HDR image
@@ -2719,81 +2720,92 @@ impl Niri {
         transforms
     }
 
+    fn configured_hdr(&self, output: &Output) -> Option<Hdr> {
+        let name = output.user_data().get::<OutputName>()?;
+        self.config.borrow().outputs.find(name)?.hdr.clone()
+    }
+
     /// Returns the HDR config of an output, but only if the output can actually do HDR
     /// (driver + sink capabilities probed by the backend), together with those capabilities.
-    fn output_hdr_config(
-        &self,
-        output: &Output,
-    ) -> Option<(niri_config::output::Hdr, OutputHdrCaps)> {
+    fn output_hdr_config(&self, output: &Output) -> Option<(Hdr, OutputHdrCaps)> {
         let caps = *output.user_data().get::<OutputHdrCaps>()?;
         if !caps.supported {
             return None;
         }
-        let name = output.user_data().get::<OutputName>()?;
-        let hdr = self.config.borrow().outputs.find(name)?.hdr.clone()?;
+        let hdr = self.configured_hdr(output)?;
         let caps = caps.with_peak_luminance(hdr.peak_luminance.map(|v| v.0));
         Some((hdr, caps))
     }
 
-    /// The PQ/BT.2020 image description describing an HDR output, with luminances from the
-    /// sink's EDID and the configured SDR reference white.
-    fn hdr_blend_description(
-        hdr: &niri_config::output::Hdr,
-        caps: OutputHdrCaps,
-    ) -> ImageDescription {
+    /// PQ encodes a 10,000 cd/m² range. The display's black level and peak describe
+    /// the target volume, independently of the encoding and the SDR reference white.
+    fn hdr_blend_description(hdr: &Hdr, caps: OutputHdrCaps) -> ImageDescription {
         // Same placeholder as build_hdr_metadata() in the TTY backend uses for sinks whose
         // EDID doesn't provide luminance data.
         let max_luminance = if caps.max_luminance > 0 {
             u32::from(caps.max_luminance)
         } else {
-            500
+            u32::from(crate::render_helpers::blend::DEFAULT_HDR_PEAK_LUMINANCE)
         };
-        let reference_luminance = hdr.reference_luminance.map(|v| v.0).unwrap_or(203.) as u32;
+        let reference_luminance = hdr
+            .reference_luminance
+            .map(|v| v.0.round())
+            .unwrap_or(DEFAULT_REFERENCE_LUMINANCE) as u32;
+        let min_luminance = u32::from(caps.min_luminance).min(max_luminance * 10_000 - 1);
         ImageDescription {
             transfer: CmTransferFunction::St2084Pq,
             primaries: CmPrimariesOption {
                 named: Some(CmPrimaries::Bt2020),
                 values: None,
             },
-            max_cll: (caps.max_luminance > 0).then(|| u32::from(caps.max_luminance)),
+            max_cll: Some(max_luminance),
             max_fall: (caps.max_frame_avg_luminance > 0)
-                .then(|| u32::from(caps.max_frame_avg_luminance)),
-            mastering_luminance: None,
+                .then(|| u32::from(caps.max_frame_avg_luminance).min(max_luminance)),
+            mastering_luminance: Some((min_luminance, max_luminance)),
             mastering_primaries: None,
-            luminances: Some((
-                u32::from(caps.min_luminance),
-                max_luminance,
-                reference_luminance,
-            )),
+            luminances: Some((0, 10_000, reference_luminance.clamp(1, 10_000))),
             windows_scrgb: false,
             windows_bt2100: false,
         }
     }
 
-    /// Construct the description for the blend space actually used by a backend frame.
-    ///
-    /// The backend supplies `hdr_active` from its accepted/staged connector state, independently
-    /// of the configured preference. If disabling HDR fails, the old HDR state can remain active
-    /// even after the HDR configuration has been removed.
+    /// Describe a blend space using the configured display capabilities.
+    #[cfg(test)]
     pub(crate) fn output_description_for_blend(
         &self,
         output: &Output,
         hdr_active: bool,
     ) -> ImageDescription {
+        self.output_description_for_frame(output, hdr_active, None)
+    }
+
+    /// Describe a backend frame without publishing it. The staged signal determines
+    /// `hdr_active` and, when available, the target (min in 0.0001 cd/m², peak and
+    /// frame average in cd/m²). That target already includes any peak override.
+    pub(crate) fn output_description_for_frame(
+        &self,
+        output: &Output,
+        hdr_active: bool,
+        target: Option<(u16, u16, u16)>,
+    ) -> ImageDescription {
         if !hdr_active {
             return ImageDescription::SRGB;
         }
-        let caps = output
-            .user_data()
-            .get::<OutputHdrCaps>()
-            .copied()
-            .unwrap_or_default();
-        let hdr = output
-            .user_data()
-            .get::<OutputName>()
-            .and_then(|name| self.config.borrow().outputs.find(name)?.hdr.clone())
-            .unwrap_or_default();
-        let caps = caps.with_peak_luminance(hdr.peak_luminance.map(|v| v.0));
+        let hdr = self.configured_hdr(output).unwrap_or_default();
+        let caps = match target {
+            Some((min_luminance, max_luminance, max_frame_avg_luminance)) => OutputHdrCaps {
+                supported: true,
+                min_luminance,
+                max_luminance,
+                max_frame_avg_luminance,
+            },
+            None => output
+                .user_data()
+                .get::<OutputHdrCaps>()
+                .copied()
+                .unwrap_or_default()
+                .with_peak_luminance(hdr.peak_luminance.map(|v| v.0)),
+        };
         Self::hdr_blend_description(&hdr, caps)
     }
 
@@ -2853,24 +2865,73 @@ impl Niri {
         let Some((hdr, caps)) = self.output_hdr_config(output) else {
             return (ImageDescription::SRGB, None);
         };
-        match hdr.mode {
-            HdrMode::On => (Self::hdr_blend_description(&hdr, caps), None),
+        let fullscreen = match hdr.mode {
+            HdrMode::On => None,
             HdrMode::Auto => {
-                let active = self
+                let Some(active) = self
                     .layout
                     .monitor_for_output(output)
                     .and_then(|mon| mon.active_window())
-                    .filter(|window| window.sizing_mode().is_fullscreen());
-                if let Some(active) = active {
-                    (
-                        Self::hdr_blend_description(&hdr, caps),
-                        Some(active.id().get()),
-                    )
-                } else {
-                    (ImageDescription::SRGB, None)
-                }
+                    .filter(|window| window.sizing_mode().is_fullscreen())
+                else {
+                    return (ImageDescription::SRGB, None);
+                };
+                Some(active.id().get())
+            }
+        };
+
+        let mut preferred = Self::hdr_blend_description(&hdr, caps);
+        // SDR must still allow clients to opt into HDR. Once PQ is committed the actual
+        // target can differ from the HDR10 EDID (e.g. low-latency Dolby Vision). Keep the
+        // current reference white and ignore a stale target after a signal or peak change.
+        if let Some(frame) = OutputColorState::committed_frame(output).filter(|frame| {
+            frame.signal == Some(hdr.signal)
+                && frame.peak_override == hdr.peak_luminance.map(|v| v.0)
+        }) {
+            preferred.mastering_luminance = frame.description.mastering_luminance;
+            preferred.max_cll = frame.description.max_cll;
+            preferred.max_fall = frame.description.max_fall;
+        }
+        (preferred, fullscreen)
+    }
+
+    fn preferred_description_for_unmapped(&self, window: &Unmapped) -> ImageDescription {
+        let InitialConfigureState::Configured {
+            output,
+            workspace_name,
+            ..
+        } = &window.state
+        else {
+            return ImageDescription::SRGB;
+        };
+
+        // Initial configure leaves the output unset for dialogs that follow their parent.
+        // The parent, named workspace or output may move or disappear before the first buffer.
+        let output = output.as_ref().filter(|o| self.output_exists(o));
+        let parent = window
+            .toplevel()
+            .parent()
+            .and_then(|p| self.layout.find_window_and_output(&p))
+            .and_then(|(_, output)| output)
+            .filter(|p| output.is_none_or(|o| o == *p));
+        let output = parent
+            .or_else(|| {
+                workspace_name
+                    .as_deref()
+                    .and_then(|name| self.layout.monitor_for_workspace(name))
+                    .map(|mon| mon.output())
+            })
+            .or(output)
+            .or_else(|| self.layout.active_output());
+
+        // An unmapped window cannot be the active fullscreen window in auto mode.
+        if let Some(output) = output {
+            let (preferred, fullscreen) = self.preferred_output_description(output);
+            if fullscreen.is_none() {
+                return preferred;
             }
         }
+        ImageDescription::SRGB
     }
 
     /// The image description we'd prefer the given surface to use.
@@ -2882,6 +2943,9 @@ impl Niri {
             root = parent;
         }
 
+        if let Some(window) = self.unmapped_windows.get(&root) {
+            return self.preferred_description_for_unmapped(window);
+        }
         if let Some((window, Some(output))) = self.layout.find_window_and_output(&root) {
             return self.preferred_description_for_window(window, output);
         }
@@ -2900,6 +2964,14 @@ impl Niri {
     /// per-output cache below avoids spurious `image_description_changed` events.
     pub fn refresh_color_management(&mut self) {
         let _span = tracy_client::span!("Niri::refresh_color_management");
+
+        // Feedback can be bound before the initial configure, or while the client is
+        // choosing a format for its first buffer.
+        for (root, window) in &self.unmapped_windows {
+            let desc = self.preferred_description_for_unmapped(window);
+            self.color_management_state
+                .preferred_changed_for_tree(root, desc);
+        }
 
         // Resolve descriptions once per output and visit its windows directly, avoiding a
         // temporary output table and a linear output search for each window.
@@ -2922,11 +2994,11 @@ impl Niri {
                     ImageDescription::SRGB
                 };
                 self.color_management_state
-                    .preferred_changed(window.toplevel().wl_surface(), desc);
+                    .preferred_changed_for_tree(window.toplevel().wl_surface(), desc);
             }
             for layer in layer_map_for_output(output).layers() {
                 self.color_management_state
-                    .preferred_changed(layer.wl_surface(), blend);
+                    .preferred_changed_for_tree(layer.wl_surface(), blend);
             }
         }
     }
@@ -8139,29 +8211,55 @@ impl ClientData for ClientState {
 /// itself, while winewayland (Proton) presents Vulkan content on a subsurface and attaches it
 /// there.
 fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription> {
-    let mut found = None;
+    // A detached subsurface can retain both its description and buffered children.
+    // Use the traversal's states directly to avoid re-entering Smithay's surface locks.
+    let mapped = |states: &SurfaceData| {
+        states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .is_some_and(|data| {
+                let data = data.lock().unwrap();
+                data.buffer().is_some() && data.view().is_some()
+            })
+    };
+    let found = Cell::new(None);
     with_surface_tree_downward(
         surface,
         (),
-        |_, _, _| TraversalAction::DoChildren(()),
         |_, states, _| {
-            if found.is_none() {
-                // The surface's states are already locked by the traversal, so read the cached
-                // state through them rather than via get_surface_description() (which would
-                // re-lock and deadlock).
-                let mut guard = states
-                    .cached_state
-                    .get::<ColorManagementSurfaceCachedState>();
-                if let Some(desc) = guard.current().description {
-                    if desc.is_hdr() {
-                        found = Some(desc);
-                    }
+            if found.get().is_some() {
+                TraversalAction::Break
+            } else if mapped(states) {
+                TraversalAction::DoChildren(())
+            } else {
+                TraversalAction::SkipChildren
+            }
+        },
+        |_, states, _| {
+            // The processor visits surfaces in stacking order, including the surface
+            // itself when its children were skipped.
+            let desc = states
+                .cached_state
+                .get::<ColorManagementSurfaceCachedState>()
+                .current()
+                .description;
+            // Wide-gamut SDR can also use BT.2020. Only engage for supported HDR encodings.
+            if let Some(desc) = desc.filter(|d| {
+                d.windows_scrgb
+                    || d.windows_bt2100
+                    || matches!(
+                        d.transfer,
+                        CmTransferFunction::St2084Pq | CmTransferFunction::ExtLinear
+                    )
+            }) {
+                if mapped(states) {
+                    found.set(Some(desc));
                 }
             }
         },
-        |_, _, _| true,
+        |_, _, _| found.get().is_none(),
     );
-    found
+    found.get()
 }
 
 fn scale_relocate_crop<E: Element>(

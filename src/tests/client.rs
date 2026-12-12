@@ -14,7 +14,7 @@ use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1};
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1;
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
-    Primaries, RenderIntent, TransferFunction, WpColorManagerV1,
+    self, Primaries, RenderIntent, TransferFunction, WpColorManagerV1,
 };
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1;
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_image_description_info_v1::{self, WpImageDescriptionInfoV1};
@@ -98,6 +98,7 @@ pub struct State {
     pub commit_timing_manager: Option<WpCommitTimingManagerV1>,
     pub decoration_manager: Option<ZxdgDecorationManagerV1>,
     pub color_manager: Option<WpColorManagerV1>,
+    pub supported_tf: Vec<TransferFunction>,
     pub color_representation_manager: Option<WpColorRepresentationManagerV1>,
     pub color_representation_events: Vec<wp_color_representation_manager_v1::Event>,
     /// Feedback objects kept alive so preferred_changed events can arrive.
@@ -113,6 +114,8 @@ pub struct State {
     pub info_luminances: Option<(u32, u32, u32)>,
     /// Last received target_luminance info event as (min ×10000, max).
     pub info_target_luminance: Option<(u32, u32)>,
+    pub info_target_max_cll: Option<u32>,
+    pub info_target_max_fall: Option<u32>,
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
@@ -257,6 +260,7 @@ impl Client {
             commit_timing_manager: None,
             decoration_manager: None,
             color_manager: None,
+            supported_tf: Vec::new(),
             color_representation_manager: None,
             color_representation_events: Vec::new(),
             surface_feedbacks: Vec::new(),
@@ -266,6 +270,8 @@ impl Client {
             info_primaries: None,
             info_luminances: None,
             info_target_luminance: None,
+            info_target_max_cll: None,
+            info_target_max_fall: None,
             windows: Vec::new(),
             layers: Vec::new(),
         };
@@ -305,6 +311,18 @@ impl Client {
         self.state.window(surface)
     }
 
+    fn query_image_info(&mut self, image: &WpImageDescriptionV1) {
+        // Optional events from a previous probe must not mask missing fields in this one.
+        self.state.info_tf = None;
+        self.state.info_primaries = None;
+        self.state.info_luminances = None;
+        self.state.info_target_luminance = None;
+        self.state.info_target_max_cll = None;
+        self.state.info_target_max_fall = None;
+        image.get_information(&self.qh, ());
+        self.connection.flush().unwrap();
+    }
+
     /// Drives the color-management requests `wayland-info` sends: bind an output's image
     /// description and query its information.
     pub fn probe_output_color_management(&mut self) {
@@ -313,8 +331,7 @@ impl Client {
 
         let output_cm = manager.get_output(&output, &self.qh, ());
         let image = output_cm.get_image_description(&self.qh, ());
-        let _info = image.get_information(&self.qh, ());
-        self.connection.flush().unwrap();
+        self.query_image_info(&image);
     }
 
     /// Creates a subsurface of `parent` with a buffer attached and committed, like winewayland does
@@ -333,16 +350,19 @@ impl Client {
             .subcompositor
             .as_ref()
             .expect("no wl_subcompositor");
-        let spbm = self.state.spbm.as_ref().unwrap();
-
         let surface = compositor.create_surface(&self.qh, ());
         let subsurface = subcompositor.get_subsurface(&surface, parent, &self.qh, ());
-        let buffer = spbm.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &self.qh, ());
-        surface.attach(Some(&buffer), 0, 0);
+        self.attach_subsurface_buffer(&surface);
         surface.commit();
         parent.commit();
         self.connection.flush().unwrap();
         (surface, subsurface)
+    }
+
+    pub fn attach_subsurface_buffer(&self, surface: &WlSurface) {
+        let spbm = self.state.spbm.as_ref().unwrap();
+        let buffer = spbm.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &self.qh, ());
+        surface.attach(Some(&buffer), 0, 0);
     }
 
     /// Drives the color-management requests an HDR-aware client (SDL3) sends at startup: create a
@@ -352,9 +372,8 @@ impl Client {
         let manager = self.state.color_manager.clone().expect("manager not bound");
         let feedback = manager.get_surface_feedback(surface, &self.qh, ());
         let image = feedback.get_preferred(&self.qh, ());
-        let _info = image.get_information(&self.qh, ());
         self.state.surface_feedbacks.push(feedback);
-        self.connection.flush().unwrap();
+        self.query_image_info(&image);
     }
 
     /// Re-queries the preferred description (without creating a new feedback object) and its info.
@@ -365,8 +384,7 @@ impl Client {
             .last()
             .expect("no feedback object");
         let image = feedback.get_preferred(&self.qh, ());
-        let _info = image.get_information(&self.qh, ());
-        self.connection.flush().unwrap();
+        self.query_image_info(&image);
     }
 
     /// Drives the color-management requests an HDR client (mpv gpu-next) sends: build a parametric
@@ -1337,15 +1355,16 @@ impl Dispatch<WpColorRepresentationManagerV1, ()> for State {
 
 impl Dispatch<WpColorManagerV1, ()> for State {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &WpColorManagerV1,
-        _event: <WpColorManagerV1 as wayland_client::Proxy>::Event,
+        event: wp_color_manager_v1::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
-        // supported_intent / supported_feature / supported_tf_named / supported_primaries_named /
-        // done — all ignored; binding alone exercises the server's bind handler.
+        if let wp_color_manager_v1::Event::SupportedTfNamed { tf } = event {
+            state.supported_tf.extend(tf.into_result());
+        }
     }
 }
 
@@ -1438,6 +1457,12 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for State {
             }
             wp_image_description_info_v1::Event::TargetLuminance { min_lum, max_lum } => {
                 state.info_target_luminance = Some((min_lum, max_lum));
+            }
+            wp_image_description_info_v1::Event::TargetMaxCll { max_cll } => {
+                state.info_target_max_cll = Some(max_cll);
+            }
+            wp_image_description_info_v1::Event::TargetMaxFall { max_fall } => {
+                state.info_target_max_fall = Some(max_fall);
             }
             _ => {}
         }

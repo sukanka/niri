@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use niri_config::output::HdrSignal;
 use niri_config::{Config, ModKey};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
@@ -125,29 +126,53 @@ impl OutputHdrCaps {
     }
 }
 
-/// The image description of the last frame successfully committed by the backend.
+/// Carry the staged signal and peak setting with the pixels. Two frames can have
+/// identical PQ descriptions even when those settings changed between submissions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameColor {
+    pub description: ImageDescription,
+    pub signal: Option<HdrSignal>,
+    pub peak_override: Option<f64>,
+}
+
+/// The color state of the last frame successfully committed by the backend.
 ///
 /// Unlike HDR capabilities and preferences, this describes accepted output state. Backends
 /// with an asynchronous or fallible commit must keep the previous value until the new frame
 /// is accepted. Backends without this entry use niri's configured blend-space model.
 #[derive(Debug)]
-pub struct OutputColorState(Mutex<ImageDescription>);
+pub struct OutputColorState(Mutex<FrameColor>);
 
 impl OutputColorState {
     pub fn committed(output: &Output) -> Option<ImageDescription> {
+        Self::committed_frame(output).map(|frame| frame.description)
+    }
+
+    pub(crate) fn committed_frame(output: &Output) -> Option<FrameColor> {
         output
             .user_data()
             .get::<Self>()
             .map(|state| *state.0.lock().unwrap())
     }
 
-    /// Publish an accepted frame's description, or initialize the known output state.
-    /// Do not call this for a staged state or a successful TEST_ONLY request.
+    /// Initialize or publish a description without a known HDR target.
     pub fn set_committed(output: &Output, description: ImageDescription) {
+        Self::set_committed_frame(
+            output,
+            FrameColor {
+                description,
+                signal: None,
+                peak_override: None,
+            },
+        );
+    }
+
+    /// Do not call this for a staged state or a successful TEST_ONLY request.
+    pub(crate) fn set_committed_frame(output: &Output, frame: FrameColor) {
         output
             .user_data()
-            .insert_if_missing_threadsafe(|| Self(Mutex::new(description)));
-        *output.user_data().get::<Self>().unwrap().0.lock().unwrap() = description;
+            .insert_if_missing_threadsafe(|| Self(Mutex::new(frame)));
+        *output.user_data().get::<Self>().unwrap().0.lock().unwrap() = frame;
     }
 }
 

@@ -3,16 +3,18 @@
 //! `use_system_lib`, a panic in a server dispatch handler unwinds across the C libwayland frame and
 //! aborts the process — so any handler panic shows up here as a failing test.
 
-use niri_config::output::Hdr;
-use niri_config::{Config, Output};
+use niri_config::output::{Hdr, HdrMode, HdrSignal};
+use niri_config::{Config, FloatOrInt, Output};
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
     Primaries, RenderIntent, TransferFunction,
 };
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+use smithay::wayland::color::management::ImageDescription;
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::client::ClientId;
 use super::*;
-use crate::backend::{OutputColorState, OutputHdrCaps};
+use crate::backend::{FrameColor, OutputColorState, OutputHdrCaps};
 
 /// A fixture whose config opts an output into HDR. The `wp_color_manager_v1` global is always
 /// advertised regardless; the `hdr` node only affects the descriptions niri hands out.
@@ -38,6 +40,10 @@ fn global_is_advertised_and_bound() {
         f.client(id).state.color_manager.is_some(),
         "wp_color_manager_v1 was not advertised/bound"
     );
+    let supported = &f.client(id).state.supported_tf;
+    assert!(supported.contains(&TransferFunction::St2084Pq));
+    assert!(supported.contains(&TransferFunction::ExtLinear));
+    assert!(!supported.contains(&TransferFunction::Hlg));
 }
 
 #[test]
@@ -92,21 +98,18 @@ fn create_parametric_hdr_description_like_mpv() {
     f.double_roundtrip(id);
 }
 
-/// Fixture whose output is `hdr mode="on"` with backend HDR capabilities injected, simulating an
-/// HDR-capable monitor on the TTY backend.
 fn fixture_with_hdr_mode_on() -> Fixture {
-    use niri_config::output::HdrMode;
+    fixture_with_hdr_mode(HdrMode::On)
+}
 
-    let mut config = Config::default();
-    config.outputs.0.push(Output {
-        name: "headless-1".to_owned(),
-        hdr: Some(Hdr {
-            mode: HdrMode::On,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let mut f = Fixture::with_config(config);
+/// Simulate an HDR-capable monitor on the TTY backend.
+fn fixture_with_hdr_mode(mode: HdrMode) -> Fixture {
+    let mut f = fixture_with_hdr();
+    f.niri().config.borrow_mut().outputs.0[0]
+        .hdr
+        .as_mut()
+        .unwrap()
+        .mode = mode;
     f.add_output(1, (1920, 1080));
 
     // The headless backend doesn't probe HDR capabilities; inject them like the TTY backend would.
@@ -142,8 +145,6 @@ fn feedback_preferred_defaults_to_srgb() {
 
 #[test]
 fn feedback_preferred_is_pq_with_mode_on() {
-    use niri_config::output::HdrSignal;
-
     for signal in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
         let mut f = fixture_with_hdr_mode_on();
         f.niri().config.borrow_mut().outputs.0[0]
@@ -156,17 +157,21 @@ fn feedback_preferred_is_pq_with_mode_on() {
         let window = f.client(id).create_window();
         let surface = window.surface.clone();
         window.commit();
-        f.roundtrip(id);
+        f.double_roundtrip(id);
+        assert!(!f.client(id).window(&surface).configures_received.is_empty());
+
+        // SDL may choose the swapchain format before it attaches its first buffer.
+        f.client(id).probe_surface_preferred(&surface);
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
+        assert_eq!(f.client(id).state.info_primaries, Some(Primaries::Bt2020));
+
         let window = f.client(id).window(&surface);
         window.attach_new_buffer();
         window.ack_last_and_commit();
         f.double_roundtrip(id);
-
-        // An SDL3-style client probes once at startup. Both transports retain the
-        // PQ/BT.2020 client contract, including when LLDV falls back to HDR10.
-        f.client(id).probe_surface_preferred(&surface);
+        f.client(id).requery_preferred();
         f.double_roundtrip(id);
-
         let client = f.client(id);
         assert_eq!(client.state.info_tf, Some(TransferFunction::St2084Pq));
         assert_eq!(client.state.info_primaries, Some(Primaries::Bt2020));
@@ -174,10 +179,86 @@ fn feedback_preferred_is_pq_with_mode_on() {
 }
 
 #[test]
-fn output_description_tracks_committed_state_independently_of_hdr_preference() {
-    use niri_config::output::HdrSignal;
-    use smithay::wayland::color::management::ImageDescription;
+fn initial_preference_uses_the_configured_output() {
+    let mut f = fixture_with_hdr_mode_on();
+    f.add_output(2, (1280, 720));
+    let id = f.add_client();
+    f.double_roundtrip(id);
 
+    for (target, other, tf) in [
+        ("headless-1", 2, TransferFunction::St2084Pq),
+        ("headless-2", 1, TransferFunction::Srgb),
+    ] {
+        f.niri_focus_output(other);
+        let output = f.client(id).output(target);
+        let window = f.client(id).create_window();
+        let surface = window.surface.clone();
+        window.set_fullscreen(Some(&output));
+        window.commit();
+        f.double_roundtrip(id);
+
+        f.client(id).probe_surface_preferred(&surface);
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_tf, Some(tf), "{target}");
+    }
+}
+
+#[test]
+fn initial_configure_notifies_dialog_on_parent_output() {
+    let mut f = fixture_with_hdr_mode_on();
+    f.add_output(2, (1280, 720));
+    f.niri_focus_output(1);
+    let id = f.add_client();
+    let parent = fullscreen_window(&mut f, id);
+    let parent = f.client(id).window(&parent).xdg_toplevel.clone();
+    f.niri_focus_output(2);
+
+    let dialog = f.client(id).create_window();
+    dialog.set_parent(Some(&parent));
+    let surface = dialog.surface.clone();
+    f.client(id).probe_surface_preferred(&surface);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::Srgb));
+    let before = f.client(id).state.preferred_changed.len();
+    surface.commit();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.preferred_changed.len(), before + 1);
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
+}
+
+#[test]
+fn initial_preference_in_auto_waits_for_active_fullscreen() {
+    let mut f = fixture_with_hdr_mode(HdrMode::Auto);
+    let id = f.add_client();
+    let previous = fullscreen_window(&mut f, id);
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.set_fullscreen(None);
+    window.commit();
+    f.double_roundtrip(id);
+
+    // A different window already has the fullscreen preference on this output.
+    f.client(id).probe_surface_preferred(&surface);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::Srgb));
+
+    // Niri avoids stealing focus from a fullscreen window. Unmap it before mapping ours.
+    previous.attach(None, 0, 0);
+    previous.commit();
+    f.double_roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
+}
+
+#[test]
+fn output_description_tracks_committed_state_independently_of_hdr_preference() {
     for signal in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
         let mut f = fixture_with_hdr_mode_on();
         f.niri().config.borrow_mut().outputs.0[0]
@@ -213,7 +294,8 @@ fn output_description_tracks_committed_state_independently_of_hdr_preference() {
         f.double_roundtrip(id);
         assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
         assert_eq!(f.client(id).state.info_primaries, Some(Primaries::Bt2020));
-        assert_eq!(f.client(id).state.info_luminances, Some((100, 800, 203)));
+        assert_eq!(f.client(id).state.info_luminances, Some((0, 10_000, 203)));
+        assert_eq!(f.client(id).state.info_target_luminance, Some((100, 800)));
 
         // Removing HDR from the config requests SDR, but a failed disabling commit
         // must keep reporting the previously accepted HDR description.
@@ -223,7 +305,11 @@ fn output_description_tracks_committed_state_independently_of_hdr_preference() {
         f.client(id).probe_output_color_management();
         f.double_roundtrip(id);
         assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
-        assert_eq!(f.client(id).state.info_luminances, Some((100, 800, 203)));
+        assert_eq!(f.client(id).state.info_luminances, Some((0, 10_000, 203)));
+        assert_eq!(f.client(id).state.info_target_luminance, Some((100, 800)));
+        f.client(id).requery_preferred();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::Srgb));
 
         OutputColorState::set_committed(&output, sdr_frame);
         f.client(id).probe_output_color_management();
@@ -235,15 +321,7 @@ fn output_description_tracks_committed_state_independently_of_hdr_preference() {
 
 #[test]
 fn auto_hdr_preference_can_engage_while_committed_output_is_sdr() {
-    use niri_config::output::HdrMode;
-    use smithay::wayland::color::management::ImageDescription;
-
-    let mut f = fixture_with_hdr_mode_on();
-    f.niri().config.borrow_mut().outputs.0[0]
-        .hdr
-        .as_mut()
-        .unwrap()
-        .mode = HdrMode::Auto;
+    let mut f = fixture_with_hdr_mode(HdrMode::Auto);
     let output = f.niri_output(1);
     OutputColorState::set_committed(&output, ImageDescription::SRGB);
 
@@ -259,30 +337,216 @@ fn auto_hdr_preference_can_engage_while_committed_output_is_sdr() {
     assert_eq!(f.client(id).state.info_primaries, Some(Primaries::Bt2020));
 }
 
+/// Model the TTY frame data before it is queued. The staged signal can be a
+/// fallback, while the peak override comes from the config used to render it.
+fn hdr_frame(f: &mut Fixture, signal: HdrSignal, target: (u16, u16, u16)) -> FrameColor {
+    let output = f.niri_output(1);
+    let niri = f.niri();
+    let config = niri.config.borrow();
+    let hdr = config.outputs.0[0].hdr.as_ref().unwrap();
+    FrameColor {
+        description: niri.output_description_for_frame(&output, true, Some(target)),
+        signal: Some(signal),
+        peak_override: hdr.peak_luminance.map(|v| v.0),
+    }
+}
+
+#[test]
+fn preferred_target_follows_committed_dolby_vision_and_hdr10_fallback() {
+    for mode in [HdrMode::On, HdrMode::Auto] {
+        let mut f = fixture_with_hdr_mode(mode);
+        f.niri().config.borrow_mut().outputs.0[0]
+            .hdr
+            .as_mut()
+            .unwrap()
+            .signal = HdrSignal::LowLatencyDolbyVision;
+        let output = f.niri_output(1);
+        OutputColorState::set_committed(&output, ImageDescription::SRGB);
+        let id = f.add_client();
+        let root = fullscreen_window(&mut f, id);
+        let child = f.client(id).create_committed_subsurface(&root);
+        let dv = hdr_frame(&mut f, HdrSignal::LowLatencyDolbyVision, (25, 1200, 700));
+        f.client(id).probe_surface_preferred(&child);
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_luminance, Some((100, 800)));
+
+        let before = f.client(id).state.preferred_changed.len();
+        OutputColorState::set_committed_frame(&output, dv);
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.preferred_changed.len(), before + 1);
+        f.client(id).requery_preferred();
+        f.double_roundtrip(id);
+        let state = &f.client(id).state;
+        assert_eq!(state.info_luminances, Some((0, 10_000, 203)));
+        assert_eq!(state.info_target_luminance, Some((25, 1200)));
+        assert_eq!(state.info_target_max_cll, Some(1200));
+        assert_eq!(state.info_target_max_fall, Some(700));
+
+        // A staged fallback must not leak into the preferred or output description.
+        let hdr10 = hdr_frame(&mut f, HdrSignal::Hdr10, (100, 800, 600));
+        f.client(id).requery_preferred();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_luminance, Some((25, 1200)));
+        f.client(id).probe_output_color_management();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_luminance, Some((25, 1200)));
+        OutputColorState::set_committed_frame(&output, hdr10);
+        f.client(id).probe_output_color_management();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_luminance, Some((100, 800)));
+        assert_eq!(f.client(id).state.preferred_changed.len(), before + 2);
+        f.client(id).requery_preferred();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_luminance, Some((100, 800)));
+    }
+}
+
+#[test]
+fn stale_commit_does_not_mask_preference_changes() {
+    let mut f = fixture_with_hdr_mode_on();
+    let output = f.niri_output(1);
+    let mut hdr = Hdr {
+        mode: HdrMode::On,
+        signal: HdrSignal::LowLatencyDolbyVision,
+        ..Default::default()
+    };
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr.clone());
+    let dv = hdr_frame(&mut f, hdr.signal, (25, 1200, 700));
+    OutputColorState::set_committed_frame(&output, dv);
+    let id = f.add_client();
+    let surface = fullscreen_window(&mut f, id);
+    f.client(id).probe_surface_preferred(&surface);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((25, 1200)));
+
+    hdr.reference_luminance = Some(FloatOrInt(240.));
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr.clone());
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_luminances, Some((0, 10_000, 240)));
+    assert_eq!(f.client(id).state.info_target_luminance, Some((25, 1200)));
+
+    // The next frame was prepared before the peak change but only commits afterwards.
+    let queued = hdr_frame(&mut f, hdr.signal, (25, 1200, 700));
+    hdr.peak_luminance = Some(FloatOrInt(450.));
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr.clone());
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((100, 450)));
+    assert_eq!(f.client(id).state.info_target_max_fall, Some(450));
+    OutputColorState::set_committed_frame(&output, queued);
+    f.double_roundtrip(id);
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((100, 450)));
+
+    hdr.peak_luminance = None;
+    hdr.signal = HdrSignal::Hdr10;
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr);
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((100, 800)));
+    assert_eq!(
+        f.niri().output_blend_description(&output),
+        queued.description
+    );
+}
+
+#[test]
+fn delayed_commit_keeps_its_target_settings_across_a_new_frame() {
+    for signal in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
+        let mut f = fixture_with_hdr_mode_on();
+        let output = f.niri_output(1);
+        OutputColorState::set_committed(&output, ImageDescription::SRGB);
+        let mut hdr = Hdr {
+            mode: HdrMode::On,
+            signal: HdrSignal::LowLatencyDolbyVision,
+            ..Default::default()
+        };
+        f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr.clone());
+        let id = f.add_client();
+        let surface = fullscreen_window(&mut f, id);
+        let queued = hdr_frame(&mut f, hdr.signal, (25, 1200, 600));
+
+        // Reload either the signal or the peak, then prepare another frame before
+        // the queued DV frame passes its real commit.
+        hdr.signal = signal;
+        let (target, preferred) = match signal {
+            HdrSignal::Hdr10 => ((100, 800, 600), (100, 800)),
+            HdrSignal::LowLatencyDolbyVision => {
+                hdr.peak_luminance = Some(FloatOrInt(450.));
+                ((25, 450, 450), (100, 450))
+            }
+        };
+        f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr);
+        let next = hdr_frame(&mut f, signal, target);
+        OutputColorState::set_committed_frame(&output, queued);
+        f.client(id).probe_output_color_management();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_luminance, Some((25, 1200)));
+        f.client(id).probe_surface_preferred(&surface);
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_luminance, Some(preferred));
+        assert_eq!(f.client(id).state.info_target_max_cll, Some(preferred.1));
+        assert_eq!(
+            f.client(id).state.info_target_max_fall,
+            Some(preferred.1.min(600))
+        );
+
+        OutputColorState::set_committed_frame(&output, next);
+        f.client(id).requery_preferred();
+        f.double_roundtrip(id);
+        assert_eq!(
+            f.client(id).state.info_target_luminance,
+            next.description.mastering_luminance
+        );
+    }
+}
+
+#[test]
+fn identical_frame_description_only_updates_preference_on_commit() {
+    let mut f = fixture_with_hdr_mode_on();
+    let output = f.niri_output(1);
+    let mut hdr = Hdr {
+        mode: HdrMode::On,
+        signal: HdrSignal::LowLatencyDolbyVision,
+        ..Default::default()
+    };
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr.clone());
+    let target = (25, 450, 450);
+    let dv = hdr_frame(&mut f, hdr.signal, target);
+    OutputColorState::set_committed_frame(&output, dv);
+    let id = f.add_client();
+    let surface = fullscreen_window(&mut f, id);
+    f.client(id).probe_surface_preferred(&surface);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((25, 450)));
+
+    // The override happens to equal the native DV peak. A rejected frame must
+    // not make the previously committed frame appear to use the new settings.
+    hdr.peak_luminance = Some(FloatOrInt(450.));
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr);
+    f.double_roundtrip(id);
+    let before = f.client(id).state.preferred_changed.len();
+    let next = hdr_frame(&mut f, HdrSignal::LowLatencyDolbyVision, target);
+    assert_eq!(dv.description, next.description);
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((100, 450)));
+    assert_eq!(f.client(id).state.preferred_changed.len(), before);
+    assert_eq!(f.niri().output_blend_description(&output), dv.description);
+
+    OutputColorState::set_committed_frame(&output, next);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.preferred_changed.len(), before + 1);
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((25, 450)));
+}
+
 #[test]
 fn preferred_rebroadcast_on_runtime_hdr_toggle() {
-    use niri_config::output::HdrMode;
-
-    // Start with HDR off in the config, on an HDR-capable output (caps injected like the TTY
-    // backend would). Toggling the `hdr` node at runtime (as a config reload does) must notify
-    // existing feedback surfaces in both directions: off -> on and on -> off.
-    let mut config = Config::default();
-    config.outputs.0.push(Output {
-        name: "headless-1".to_owned(),
-        hdr: None,
-        ..Default::default()
-    });
-    let mut f = Fixture::with_config(config);
-    f.add_output(1, (1920, 1080));
-    f.niri_output(1)
-        .user_data()
-        .insert_if_missing(|| OutputHdrCaps {
-            supported: true,
-            max_luminance: 800,
-            min_luminance: 100,
-            max_frame_avg_luminance: 600,
-        });
-
+    let mut f = fixture_with_hdr_mode_on();
     let id = f.add_client();
     let window = f.client(id).create_window();
     let surface = window.surface.clone();
@@ -293,7 +557,41 @@ fn preferred_rebroadcast_on_runtime_hdr_toggle() {
     window.ack_last_and_commit();
     f.double_roundtrip(id);
 
-    f.client(id).probe_surface_preferred(&surface);
+    check_preferred_toggle(&mut f, id, &surface);
+}
+
+#[test]
+fn subsurface_preferred_changed_on_window_and_layer() {
+    for layer in [false, true] {
+        let mut f = fixture_with_hdr_mode_on();
+        let id = f.add_client();
+        let root = if layer {
+            let layer = f.client(id).create_layer(None, Layer::Top, "test");
+            let root = layer.surface.clone();
+            layer.layer_surface.set_size(100, 100);
+            layer.commit();
+            f.double_roundtrip(id);
+            let layer = f.client(id).layer(&root);
+            layer.attach_new_buffer();
+            layer.set_size(100, 100);
+            layer.ack_last_and_commit();
+            root
+        } else {
+            fullscreen_window(&mut f, id)
+        };
+        let child = f.client(id).create_committed_subsurface(&root);
+        let grandchild = f.client(id).create_committed_subsurface(&child);
+        root.commit();
+        f.double_roundtrip(id);
+        // Only the grandchild has a feedback object.
+        check_preferred_toggle(&mut f, id, &grandchild);
+    }
+}
+
+fn check_preferred_toggle(f: &mut Fixture, id: ClientId, surface: &WlSurface) {
+    f.niri().config.borrow_mut().outputs.0[0].hdr = None;
+    f.double_roundtrip(id);
+    f.client(id).probe_surface_preferred(surface);
     f.double_roundtrip(id);
     assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::Srgb));
 
@@ -304,10 +602,7 @@ fn preferred_rebroadcast_on_runtime_hdr_toggle() {
         ..Default::default()
     });
     f.double_roundtrip(id);
-    assert!(
-        f.client(id).state.preferred_changed.len() > notified,
-        "enabling hdr at runtime must send preferred_changed"
-    );
+    assert_eq!(f.client(id).state.preferred_changed.len(), notified + 1);
     f.client(id).requery_preferred();
     f.double_roundtrip(id);
     assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
@@ -317,10 +612,7 @@ fn preferred_rebroadcast_on_runtime_hdr_toggle() {
     let notified = f.client(id).state.preferred_changed.len();
     f.niri().config.borrow_mut().outputs.0[0].hdr = None;
     f.double_roundtrip(id);
-    assert!(
-        f.client(id).state.preferred_changed.len() > notified,
-        "disabling hdr at runtime must send preferred_changed"
-    );
+    assert_eq!(f.client(id).state.preferred_changed.len(), notified + 1);
     f.client(id).requery_preferred();
     f.double_roundtrip(id);
     assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::Srgb));
@@ -362,21 +654,9 @@ fn preferred_identities_are_stable() {
 fn hdr_description_on_subsurface_engages() {
     // winewayland (Proton) attaches the HDR image description to a Vulkan *subsurface* of the
     // toplevel, not the toplevel surface itself. Engagement must search the surface tree.
-    let mut f = fixture_with_hdr_mode_on();
-
+    let mut f = fixture_with_hdr_mode(HdrMode::Auto);
     let id = f.add_client();
-    let window = f.client(id).create_window();
-    let surface = window.surface.clone();
-    window.commit();
-    f.roundtrip(id);
-    let window = f.client(id).window(&surface);
-    window.attach_new_buffer();
-    window.set_fullscreen(None);
-    window.ack_last_and_commit();
-    f.double_roundtrip(id);
-    let window = f.client(id).window(&surface);
-    window.ack_last_and_commit();
-    f.double_roundtrip(id);
+    let surface = fullscreen_window(&mut f, id);
 
     // Vulkan-style subsurface carrying the HDR description.
     let subsurface = f.client(id).create_committed_subsurface(&surface);
@@ -389,17 +669,122 @@ fn hdr_description_on_subsurface_engages() {
     );
     f.roundtrip(id);
     // The description is double-buffered; commit the subsurface and sync via the parent.
-    let subsurface_clone = subsurface.clone();
-    subsurface_clone.commit();
-    f.client(id).window(&surface).surface.commit();
+    subsurface.commit();
+    surface.commit();
     f.double_roundtrip(id);
 
     let output = f.niri_output(1);
-    let desc = f.niri().output_hdr_image_description(&output);
-    assert!(
-        desc.is_some_and(|d| d.is_hdr()),
-        "HDR description on a subsurface must engage HDR, got {desc:?}"
+    assert!(f.niri().output_hdr_image_description(&output).is_some());
+    assert_ne!(
+        f.niri().output_blend_description(&output),
+        ImageDescription::SRGB
     );
+
+    // Detaching a buffer leaves the committed description in place.
+    subsurface.attach(None, 0, 0);
+    subsurface.commit();
+    surface.commit();
+    f.double_roundtrip(id);
+    assert_eq!(f.niri().output_hdr_image_description(&output), None);
+    assert_eq!(
+        f.niri().output_blend_description(&output),
+        ImageDescription::SRGB
+    );
+}
+
+#[test]
+fn topmost_mapped_hdr_description_supplies_metadata() {
+    let mut f = fixture_with_hdr_mode(HdrMode::Auto);
+    let id = f.add_client();
+    let root = fullscreen_window(&mut f, id);
+    f.client(id).create_and_attach_scrgb_description(&root);
+    let child = f.client(id).create_committed_subsurface(&root);
+    f.client(id).create_and_attach_bt2100_description(&child);
+    child.commit();
+    root.commit();
+    f.double_roundtrip(id);
+    let output = f.niri_output(1);
+    assert!(
+        f.niri()
+            .output_hdr_image_description(&output)
+            .unwrap()
+            .windows_bt2100
+    );
+
+    child.attach(None, 0, 0);
+    child.commit();
+    root.commit();
+    f.double_roundtrip(id);
+    assert!(
+        f.niri()
+            .output_hdr_image_description(&output)
+            .unwrap()
+            .windows_scrgb
+    );
+}
+
+#[test]
+fn auto_ignores_hdr_descendants_of_an_unmapped_subsurface() {
+    let mut f = fixture_with_hdr_mode(HdrMode::Auto);
+    let id = f.add_client();
+    let root = fullscreen_window(&mut f, id);
+    let parent = f.client(id).create_committed_subsurface(&root);
+    let child = f.client(id).create_committed_subsurface(&parent);
+    f.client(id).create_and_attach_scrgb_description(&child);
+    child.commit();
+    parent.commit();
+    root.commit();
+    f.double_roundtrip(id);
+    let output = f.niri_output(1);
+    assert!(f.niri().output_hdr_image_description(&output).is_some());
+
+    parent.attach(None, 0, 0);
+    parent.commit();
+    root.commit();
+    f.double_roundtrip(id);
+    assert_eq!(f.niri().output_hdr_image_description(&output), None);
+
+    // The child keeps its buffer and becomes visible when its parent remaps.
+    f.client(id).attach_subsurface_buffer(&parent);
+    parent.commit();
+    root.commit();
+    f.double_roundtrip(id);
+    assert!(f.niri().output_hdr_image_description(&output).is_some());
+}
+
+#[test]
+fn auto_hdr_uses_transfer_function_instead_of_gamut() {
+    for (tf, primaries, hdr) in [
+        (TransferFunction::Gamma22, Primaries::Bt2020, false),
+        (TransferFunction::ExtLinear, Primaries::Srgb, true),
+        (TransferFunction::St2084Pq, Primaries::Srgb, true),
+    ] {
+        let mut f = fixture_with_hdr_mode(HdrMode::Auto);
+        let id = f.add_client();
+        let surface = fullscreen_window(&mut f, id);
+        f.client(id).create_and_attach_hdr_description(
+            &surface,
+            tf,
+            primaries,
+            RenderIntent::Perceptual,
+        );
+        surface.commit();
+        f.double_roundtrip(id);
+        let output = f.niri_output(1);
+        assert_eq!(
+            f.niri().output_hdr_image_description(&output).is_some(),
+            hdr,
+            "{tf:?}"
+        );
+        f.client(id).probe_output_color_management();
+        f.double_roundtrip(id);
+        let expected = if hdr {
+            TransferFunction::St2084Pq
+        } else {
+            TransferFunction::Srgb
+        };
+        assert_eq!(f.client(id).state.info_tf, Some(expected), "{tf:?}");
+    }
 }
 
 /// Sets up a fullscreen window with a committed buffer and returns its surface, the shared
@@ -494,21 +879,96 @@ fn output_description_luminances_satisfy_wine_hdr_check() {
     f.double_roundtrip(id);
 
     let client = f.client(id);
-    let (_, _, reference_lum) = client
+    let (min_lum, max_lum, reference_lum) = client
         .state
         .info_luminances
         .expect("the luminances info event must be sent");
-    let (_, max_target_lum) = client
+    let (min_target_lum, max_target_lum) = client
         .state
         .info_target_luminance
         .expect("the target_luminance info event must be sent");
-    // Reference white 203 cd/m² (default), max target = the injected EDID max of 800 cd/m².
-    assert_eq!(reference_lum, 203);
-    assert_eq!(max_target_lum, 800);
+    assert_eq!((min_lum, max_lum, reference_lum), (0, 10_000, 203));
+    assert_eq!((min_target_lum, max_target_lum), (100, 800));
+    assert_eq!(client.state.info_target_max_cll, Some(800));
+    assert_eq!(client.state.info_target_max_fall, Some(600));
     assert!(
         max_target_lum > reference_lum,
         "wine's HDR display detection requires max target luminance > reference white"
     );
+}
+
+#[test]
+fn pq_volume_with_missing_edid_or_overridden_peak() {
+    let mut f = fixture_with_hdr();
+    f.add_output(1, (1920, 1080));
+    let output = f.niri_output(1);
+    output.user_data().insert_if_missing(|| OutputHdrCaps {
+        supported: true,
+        ..Default::default()
+    });
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(Hdr {
+        mode: HdrMode::On,
+        reference_luminance: Some(FloatOrInt(0.)),
+        ..Default::default()
+    });
+    let id = f.add_client();
+    f.double_roundtrip(id);
+    f.client(id).probe_output_color_management();
+    f.double_roundtrip(id);
+    let (min, max, reference) = f.client(id).state.info_luminances.unwrap();
+    assert_eq!((min, max), (0, 10_000));
+    assert!((1..=max).contains(&reference));
+    assert_eq!(f.client(id).state.info_target_luminance, Some((0, 500)));
+
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(Hdr {
+        mode: HdrMode::On,
+        reference_luminance: Some(FloatOrInt(240.)),
+        peak_luminance: Some(FloatOrInt(650.)),
+        ..Default::default()
+    });
+    f.client(id).probe_output_color_management();
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_luminances, Some((0, 10_000, 240)));
+    assert_eq!(f.client(id).state.info_target_luminance, Some((0, 650)));
+}
+
+#[test]
+fn frame_target_takes_precedence_over_peak_override() {
+    let mut f = fixture_with_hdr_mode_on();
+    let output = f.niri_output(1);
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(Hdr {
+        mode: HdrMode::On,
+        reference_luminance: Some(FloatOrInt(220.)),
+        peak_luminance: Some(FloatOrInt(400.)),
+        ..Default::default()
+    });
+    let niri = f.niri();
+    let configured = niri.output_description_for_blend(&output, true);
+    assert_eq!(configured.mastering_luminance, Some((100, 400)));
+    assert_eq!(configured.max_fall, Some(400));
+    let target = Some((32, 1200, 700));
+    let frame = niri.output_description_for_frame(&output, true, target);
+    assert_eq!(frame.luminances, Some((0, 10_000, 220)));
+    assert_eq!(frame.mastering_luminance, Some((32, 1200)));
+    assert_eq!(frame.max_cll, Some(1200));
+    assert_eq!(frame.max_fall, Some(700));
+    assert_eq!(
+        niri.output_description_for_frame(&output, false, target),
+        ImageDescription::SRGB
+    );
+    assert_eq!(niri.output_blend_description(&output), configured);
+
+    // A description alone says nothing about which signal or peak setting
+    // produced it. Publish it as-is without overriding the configured preference.
+    OutputColorState::set_committed(&output, frame);
+    assert_eq!(niri.output_blend_description(&output), frame);
+    let id = f.add_client();
+    let surface = fullscreen_window(&mut f, id);
+    f.client(id).probe_surface_preferred(&surface);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_luminance, Some((100, 400)));
+    assert_eq!(f.client(id).state.info_target_max_cll, Some(400));
+    assert_eq!(f.client(id).state.info_target_max_fall, Some(400));
 }
 
 #[test]
