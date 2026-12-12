@@ -234,10 +234,9 @@ def report_mpv(data):
     video = mpv_colors(data.get("video-params"))
     target = mpv_colors(data.get("video-target-params"))
     rows = [("Video (video-params)", video)]
-    if isinstance(data.get("video-out-params"), dict):
-        filtered = mpv_colors(data["video-out-params"])
-        if filtered != video:
-            rows.append(("After filters (video-out-params)", filtered))
+    filtered = mpv_colors(data.get("video-out-params"))
+    if isinstance(data.get("video-out-params"), dict) and filtered != video:
+        rows.append(("After filters (video-out-params)", filtered))
     rows.append(("Display (video-target-params)", target))
     for label, (matrix, primaries, gamma) in rows:
         print(f"mpv {label}: matrix={matrix} primaries={primaries} gamma={gamma}")
@@ -256,6 +255,17 @@ def report_mpv(data):
         print("mpv identifies the video input as Dolby Vision.")
     elif video[0] != "unknown":
         print("The input matrix alone cannot establish Dolby Vision processing.")
+    if video[2] == filtered[2] == "pq" and filtered[0] != video[0]:
+        if filtered[0] == "dolbyvision":
+            print(
+                "The filtered frame carries a Dolby Vision matrix. "
+                "This can happen when mpv pairs an enhancement track with a PQ base layer."
+            )
+        elif video[0] == "dolbyvision" and filtered[0] != "unknown":
+            print(
+                "The filtered PQ frame no longer reports the Dolby Vision matrix. "
+                "Check the filter chain before relying on the track profile."
+            )
     if target == ("rgb", "bt.2020", "pq"):
         print("An RGB + BT.2020 + PQ target is compatible with both LLDV and HDR10.")
     elif target[2] == "pq":

@@ -285,6 +285,31 @@ class MpvTests(unittest.TestCase):
         self.assertIn("SDR target", text)
         self.assertNotIn("compatible with", text)
 
+    def test_paired_or_filtered_dv_stays_separate_from_the_rgb_target(self):
+        base = {"colormatrix": "bt.2020-ncl", "gamma": "pq"}
+        dv = {"colormatrix": "dolbyvision", "gamma": "pq"}
+        for video, filtered, phrase in (
+            (base, dv, "pairs an enhancement track"),
+            (dv, base, "no longer reports the Dolby Vision matrix"),
+        ):
+            output = StringIO()
+            with redirect_stdout(output):
+                dovi_probe.report_mpv(
+                    {
+                        "video-params": video,
+                        "video-out-params": filtered,
+                        "video-target-params": {
+                            "colormatrix": "rgb",
+                            "gamma": "pq",
+                            "primaries": "bt.2020",
+                        },
+                    }
+                )
+            text = output.getvalue()
+            self.assertIn(phrase, text)
+            self.assertIn("compatible with both LLDV and HDR10", text)
+            self.assertNotIn("declares Dolby Vision Profile", text)
+
     def test_track_declaration_and_filtered_pixels_are_separate(self):
         output = StringIO()
         with redirect_stdout(output):
