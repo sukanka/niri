@@ -428,6 +428,8 @@ struct Surface {
     /// Explicit RGB link depth for LLDV on this connector and compositor format.
     ll_dv_bpc: Option<u32>,
     color_retries: ColorRetries,
+    /// A wake or VRR change on an otherwise idle output still needs a real flip.
+    submission_retry: SubmissionRetry,
     /// NVIDIA's HDMI VSIF property permits a bounded neutral/clear recovery.
     vsif_recovery_supported: bool,
     hdr_vsif_recovery: HdrVsifRecovery,
@@ -497,8 +499,9 @@ impl Surface {
             return false;
         }
         let changed = previous != self.compositor.vrr_enabled();
-        if changed && self.ll_dv_bpc.is_some() && self.color_config.0.is_some() {
-            self.last_blend = None;
+        if changed {
+            self.submission_retry.arm();
+            self.hdr_vsif_recovery.config_changed();
         }
         changed
     }
@@ -971,6 +974,7 @@ impl Tty {
                     // initial tests during the scan. Smithay may still hold an older frame.
                     for surface in device.surfaces.values_mut() {
                         surface.color_retries.reset();
+                        surface.submission_retry.arm();
                         surface.hdr_vsif_recovery.config_changed();
                     }
                     self.device_changed(node.dev_id(), niri, true);
@@ -2156,6 +2160,7 @@ impl Tty {
             ll_dv_primaries: dolby_vision.and_then(|dv| target_primaries(dv.primaries)),
             ll_dv_bpc,
             color_retries: ColorRetries::default(),
+            submission_retry: SubmissionRetry::armed(),
             vsif_recovery_supported,
             hdr_vsif_recovery: HdrVsifRecovery::default(),
             color_update_deferred: false,
@@ -2456,9 +2461,9 @@ impl Tty {
                 if let Some((attempted, key)) = queued_color {
                     // A queued frame can predate a VRR change, config reload or VT switch.
                     // Do not spend the new link's retry budget on its failure.
-                    if key != surface.color_retries.key(surface.compositor.vrr_enabled())
-                        && !surface.hdr_vsif_recovery.in_progress()
-                    {
+                    if key != surface.color_retries.key(surface.compositor.vrr_enabled()) {
+                        // Re-stage any outstanding neutral/clear step on the current link.
+                        // The obsolete failure must not block cleanup or reject the new target.
                         surface.color_update_deferred = true;
                         surface.last_blend = None;
                         restore_accepted_color_state(surface);
@@ -2893,6 +2898,10 @@ impl Tty {
             Ok(renderer) => renderer,
             Err(err) => {
                 warn!(%render_node, "error creating renderer for output GPU: {err:?}");
+                if surface.submission_retry.retry_render() {
+                    surface.color_update_deferred = true;
+                    queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+                }
                 return rv;
             }
         };
@@ -3232,6 +3241,8 @@ impl Tty {
             Err(err) => {
                 if let RenderFrameError::PrepareFrame(err) = &err {
                     recover_after_frame_error(surface, attempted, err);
+                } else if surface.submission_retry.retry_render() {
+                    surface.color_update_deferred = true;
                 }
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
@@ -3243,11 +3254,10 @@ impl Tty {
 
         // The timer also drives deferred color transitions. An immediate redraw here can
         // spin on a busy swapchain when no pixels changed.
+        // The outer redraw clears a queued redraw when a render was skipped. Let the
+        // timer drive the one-shot PQ fallback even if no client damages another frame.
+        surface.color_update_deferred |= linear && !surface.composition.linear();
         queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
-        if linear && !surface.composition.linear() {
-            // The failed linear pass submitted nothing. Rebuild in PQ even on an idle desktop.
-            niri.queue_redraw(output);
-        }
 
         rv
     }
@@ -3567,6 +3577,7 @@ impl Tty {
 
                     surface.hdr_vsif_recovery.device_reset();
                     surface.color_retries.reset();
+                    surface.submission_retry.arm();
                     surface.last_frame_status = None;
                     surface.last_blend = None;
                     surface.color_update_deferred = false;
@@ -3811,7 +3822,8 @@ impl Tty {
                 // budget when the configuration for this output actually changed.
                 let change_mode = surface.compositor.pending_mode() != mode;
                 let color_config = (config.hdr.clone(), config.max_bpc);
-                if change_mode || surface.color_config != color_config {
+                let color_changed = surface.color_config != color_config;
+                if color_changed {
                     surface.color_config = color_config;
                     surface.color_retries.reset();
                     surface.hdr_vsif_recovery.config_changed();
@@ -3836,7 +3848,7 @@ impl Tty {
                 };
 
                 let vrr = effective_vrr(&config, output_state.on_demand_vrr_enabled, locked);
-                if !change_mode && vrr_enabled == vrr {
+                if !change_mode && !color_changed && vrr_enabled == vrr {
                     continue;
                 }
 
@@ -3870,8 +3882,17 @@ impl Tty {
                     );
                     if let Err(err) = surface.compositor.use_mode(mode) {
                         warn!("error changing mode: {err:?}");
+                        if vrr_changed || color_changed {
+                            niri.queue_redraw(&output);
+                        }
                         continue;
                     }
+                    // Only a successfully staged mode makes the old failure cache obsolete.
+                    if !color_changed {
+                        surface.color_retries.reset();
+                        surface.hdr_vsif_recovery.config_changed();
+                    }
+                    surface.submission_retry.arm();
 
                     let wl_mode = Mode::from(mode);
                     output.change_current_state(Some(wl_mode), None, None, None);
@@ -3881,7 +3902,7 @@ impl Tty {
                         surface.compositor.vrr_enabled(),
                     );
                     niri.output_resized(&output);
-                } else if vrr_changed {
+                } else if vrr_changed || color_changed {
                     niri.queue_redraw(&output);
                 }
             }
@@ -4897,6 +4918,44 @@ fn hdr_connector_color_state(
     }
 }
 
+/// Retry an idle output's first submission through the existing vblank timer. A driver
+/// may accept a VRR test while leaving commit_pending() false until the next flip.
+#[derive(Debug, Default)]
+struct SubmissionRetry(u8);
+
+impl SubmissionRetry {
+    fn armed() -> Self {
+        Self(4)
+    }
+
+    fn arm(&mut self) {
+        *self = Self::armed();
+    }
+
+    fn submitted(&mut self) {
+        self.0 = 0;
+    }
+
+    fn retry(&mut self, err: &GbmFrameError) -> bool {
+        (temporary_color_state_error(err)
+            || matches!(
+                err,
+                FrameError::Allocator(_)
+                    | FrameError::FramebufferExport(_)
+                    | FrameError::AsDmabufError(_)
+            ))
+            && self.retry_render()
+    }
+
+    fn retry_render(&mut self) -> bool {
+        let Some(remaining) = self.0.checked_sub(1) else {
+            return false;
+        };
+        self.0 = remaining;
+        true
+    }
+}
+
 /// On-demand and lock-screen VRR can flip often. Test each link configuration once
 /// per mode and device lifetime, without reusing failures from the other VRR state.
 #[derive(Debug, Default)]
@@ -4910,6 +4969,30 @@ struct ColorFailures {
     ll_dv_attempt: LldvAttempt,
     ll_dv_link_failure: Option<String>,
     failed_color_state: Option<ConnectorColorState>,
+    /// A permanent rollback failure only blocks this exact pending/accepted pair.
+    blocked_restore: Option<(ConnectorColorState, ConnectorColorState)>,
+    resource_failures: u8,
+}
+
+impl ColorFailures {
+    /// Buffer acquisition and export precede the connector test. A resource failure
+    /// gives no evidence about signal support, even if its errno is permanent.
+    /// Return None only when a DRM rejection may advance the fallback state.
+    fn deferred_test(&mut self, err: &GbmFrameError) -> Option<bool> {
+        if temporary_color_state_error(err) {
+            return Some(true);
+        }
+        if matches!(err, FrameError::DrmError(_)) {
+            return None;
+        }
+        self.resource_failures = self.resource_failures.saturating_add(1);
+        Some(self.resource_failures <= 4)
+    }
+
+    fn accepted(&mut self) {
+        self.resource_failures = 0;
+        self.blocked_restore = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5020,6 +5103,7 @@ fn publish_committed_frame(output: &Output, surface: &mut Surface) {
         status.mode = Some(ipc_mode(surface.compositor.current_mode()));
         status.presentation_mode = Some(frame.presentation_mode);
         status.vrr_enabled = Some(surface.compositor.vrr_enabled());
+        surface.submission_retry.submitted();
         surface.last_frame_status = Some(status);
     }
 }
@@ -5265,19 +5349,32 @@ fn rollback_color_state(surface: &Surface) -> ConnectorColorState {
 fn restore_accepted_color_state(surface: &mut Surface) -> bool {
     surface.retry_color_restore = false;
     let current = rollback_color_state(surface);
-    if surface.compositor.pending_color_state() == current {
+    let pending = surface.compositor.pending_color_state();
+    let retry = surface
+        .color_retries
+        .current_mut(surface.compositor.vrr_enabled());
+    if pending == current {
+        retry.accepted();
         return true;
+    }
+    if retry.blocked_restore == Some((pending, current)) {
+        return false;
     }
     if surface.compositor.queued_frame().is_some() {
         surface.retry_color_restore = true;
     } else if let Err(err) = surface.compositor.use_color_state(current) {
-        surface.retry_color_restore = temporary_color_state_error(&err);
+        if let Some(deferred) = retry.deferred_test(&err) {
+            surface.retry_color_restore = deferred;
+        } else {
+            retry.blocked_restore = Some((pending, current));
+        }
         warn!(
             connector = surface.name.connector,
             ?current,
             "could not restore the accepted connector color state: {err:?}"
         );
     } else {
+        retry.accepted();
         return true;
     }
     surface.color_update_deferred |= surface.retry_color_restore;
@@ -5369,30 +5466,33 @@ fn reconcile_connector_color_state(
     let vrr = surface.compositor.vrr_enabled();
     for _ in 0..5 {
         advance_vsif_recovery(surface);
-        let retry = surface.color_retries.current_mut(vrr);
+        let retry = surface.color_retries.current(vrr);
         let desired = retry.ll_dv_attempt.target(requested, hdr10_fallback);
         let Some(target) = surface.hdr_vsif_recovery.target(desired) else {
             return false;
         };
         let pending = surface.compositor.pending_color_state();
+        if let Some(frame) = surface.compositor.queued_frame() {
+            let key = frame.user_data.color_key;
+            if pending != target || key != surface.color_retries.key(vrr) {
+                // Wait for frame_submitted(). A replacement would relabel the old pixels.
+                surface.color_update_deferred = true;
+                return false;
+            }
+        }
         if !surface.hdr_vsif_recovery.in_progress() && retry.failed_color_state == Some(target) {
-            // If even rollback failed, pending can still be the rejected target.
-            return pending == rollback_color_state(surface);
+            // Another VRR state may have staged this rejected target before a busy flip.
+            return restore_accepted_color_state(surface);
         }
         if pending == target {
             surface.hdr_vsif_recovery.staged(target);
             advance_vsif_recovery(surface);
             return true;
         }
-        if surface.compositor.queued_frame().is_some() {
-            // Smithay submits this already-rendered frame later from frame_submitted().
-            // Its pixels must keep their original pending connector colour state.
-            surface.color_update_deferred = true;
-            return true;
-        }
-
         match surface.compositor.use_color_state(target) {
             Ok(()) => {
+                let retry = surface.color_retries.current_mut(vrr);
+                retry.accepted();
                 if !surface.hdr_vsif_recovery.clearing() {
                     retry.failed_color_state = None;
                 }
@@ -5415,9 +5515,9 @@ fn reconcile_connector_color_state(
                     ?target,
                     "failed to update HDR signalling: {err:?}"
                 );
-                if temporary_color_state_error(&err) {
+                if let Some(deferred) = surface.color_retries.current_mut(vrr).deferred_test(&err) {
                     // Pending can still contain a previous failed commit if rollback failed.
-                    surface.color_update_deferred = true;
+                    surface.color_update_deferred = deferred;
                     return pending == surface.compositor.current_color_state();
                 }
                 reject_color_state(surface, target, &err, "DRM color test");
@@ -5489,7 +5589,11 @@ fn recover_after_frame_error(
             .ll_dv_attempt,
         err,
     ) {
-        ColorFrameFailure::Ignore => (),
+        ColorFrameFailure::Ignore => {
+            if surface.submission_retry.retry(err) {
+                surface.color_update_deferred = true;
+            }
+        }
         ColorFrameFailure::Defer => {
             surface.color_update_deferred = true;
             if !queued {
@@ -6002,6 +6106,46 @@ mod tests {
             ),
             Ignore
         );
+    }
+
+    #[test]
+    fn resource_exhaustion_does_not_reject_a_color_test_or_rollback() {
+        use super::{ColorFailures, DrmError, GbmFrameError};
+        let mut failed = ColorFailures::default();
+        let oom = GbmFrameError::Allocator(std::io::Error::from_raw_os_error(libc::ENOMEM));
+        for _ in 0..4 {
+            assert_eq!(failed.deferred_test(&oom), Some(true));
+        }
+        assert_eq!(failed.deferred_test(&oom), Some(false));
+        assert_eq!(failed.blocked_restore, None);
+        assert_eq!(failed.ll_dv_attempt, LldvAttempt::Explicit);
+        failed.accepted();
+        assert_eq!(failed.deferred_test(&oom), Some(true));
+        assert_eq!(
+            failed.deferred_test(&GbmFrameError::DrmError(DrmError::DeviceInactive)),
+            Some(true)
+        );
+        assert_eq!(
+            failed.deferred_test(&GbmFrameError::DrmError(DrmError::NoPlane)),
+            None
+        );
+    }
+
+    #[test]
+    fn idle_submission_retries_are_bounded_and_stop_after_a_real_flip() {
+        let busy = super::GbmFrameError::NoFreeSlotsError;
+        let mut retry = super::SubmissionRetry::default();
+        assert!(!retry.retry(&busy));
+        retry.arm();
+        assert!(!retry.retry(&super::GbmFrameError::EmptyFrame));
+        for _ in 0..4 {
+            assert!(retry.retry(&busy));
+        }
+        assert!(!retry.retry(&busy));
+        retry.arm();
+        assert!(retry.retry(&busy));
+        retry.submitted();
+        assert!(!retry.retry(&busy));
     }
 
     #[test]
