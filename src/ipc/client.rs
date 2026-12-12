@@ -744,6 +744,15 @@ fn format_render_status(output: &OutputRenderStatus) -> String {
 
     if let Some(frame) = &output.last_frame {
         writeln!(text, "  Last submitted DRM frame:").unwrap();
+        if let Some(mode) = frame.mode {
+            let refresh = mode.refresh_rate as f64 / 1000.;
+            writeln!(
+                text,
+                "    Committed mode: {}x{} @ {refresh:.3} Hz",
+                mode.width, mode.height
+            )
+            .unwrap();
+        }
         writeln!(
             text,
             "    Direct scanout: {}",
@@ -1118,6 +1127,7 @@ mod tests {
                 fallback_reason: None,
             }),
             last_frame: Some(niri_ipc::OutputFrameStatus {
+                mode: None,
                 direct_scanout: false,
                 presentation_mode: Some(OutputPresentationMode::VSync),
                 scanout_failures: vec![],
@@ -1256,6 +1266,22 @@ mod tests {
     }
 
     #[test]
+    fn render_status_legacy_frame_without_mode() {
+        let status: OutputRenderStatus = serde_json::from_value(json!({
+            "name": "DP-1",
+            "last_frame": {
+                "direct_scanout": true,
+                "presentation_mode": "VSync",
+                "scanout_failures": []
+            }
+        }))
+        .unwrap();
+        let text = format_render_status(&status);
+        assert!(!text.contains("Committed mode:"));
+        assert!(text.contains("Submitted presentation mode: VSync (synchronized)"));
+    }
+
+    #[test]
     fn render_status_submitted_frame_text() {
         let status = OutputRenderStatus {
             name: "DP-1".to_owned(),
@@ -1267,6 +1293,12 @@ mod tests {
             hdr_signal: None,
             hdr_details: None,
             last_frame: Some(niri_ipc::OutputFrameStatus {
+                mode: Some(Mode {
+                    width: 3840,
+                    height: 2160,
+                    refresh_rate: 119_880,
+                    is_preferred: false,
+                }),
                 direct_scanout: false,
                 presentation_mode: Some(OutputPresentationMode::Async),
                 scanout_failures: vec![ScanoutFailureReason::ColorTransformUnsupported],
@@ -1280,6 +1312,7 @@ mod tests {
           VRR on last submitted frame: yes
           HDR enabled: no
           Last submitted DRM frame:
+            Committed mode: 3840x2160 @ 119.880 Hz
             Direct scanout: no
             Submitted presentation mode: Async (tearing allowed)
             Element scanout failures (not exhaustive):

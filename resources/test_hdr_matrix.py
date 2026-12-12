@@ -34,7 +34,10 @@ def sample(state=DV, timestamp=1):
     }
     status = {
         "name": NAME,
-        "last_frame": {"direct_scanout": False},
+        "last_frame": {
+            "direct_scanout": False,
+            "mode": dict(output["modes"][output["current_mode"]], is_preferred=False),
+        },
         "vrr_enabled": vrr == "on",
         "hdr_enabled": signal != "sdr",
         "hdr_details": {},
@@ -145,8 +148,11 @@ class ObservationTests(unittest.TestCase):
     def test_disabled_output_and_older_reply(self):
         item = sample()
         item["output"]["current_mode"] = None
+        self.assertEqual(matrix.observe(NAME, item).state, "unknown")
+        item["render_status"] = None
         self.assertEqual(matrix.observe(NAME, item).state, "skipped")
         item = sample()
+        del item["render_status"]["last_frame"]["mode"]
         del item["render_status"]["hdr_details"]
         reading = matrix.observe(NAME, item)
         self.assertEqual(reading.state, DV)
@@ -159,6 +165,24 @@ class ObservationTests(unittest.TestCase):
         code, text = evaluate(data, "--sequence", DV, SDR)
         self.assertEqual(code, 1)
         self.assertIn("warning: LLDV link fields", text)
+
+    def test_pending_240_hz_does_not_count_as_submitted(self):
+        data = recording(DV, DV)
+        for item in data["samples"]:
+            item["render_status"]["last_frame"]["mode"]["refresh_rate"] = 119880
+        code, text = evaluate(data, "--sequence", DV)
+        self.assertEqual(code, 1)
+        self.assertIn("x2 unknown unverified mode mismatch", text)
+        self.assertNotIn("committed=", text)
+
+    def test_submitted_mode_checks_dimensions_and_exact_millihertz(self):
+        for changes in ({"width": 1920}, {"height": 1080}, {"refresh_rate": 240000.0}):
+            item = sample()
+            item["render_status"]["last_frame"]["mode"].update(changes)
+            self.assertEqual(matrix.observe(NAME, item).state, "unknown")
+        item = sample()
+        item["output"]["modes"][2]["is_preferred"] = True
+        self.assertEqual(matrix.observe(NAME, item).state, DV)
 
     def test_current_physical_mode_only(self):
         for index in (-1, 3, True, "1"):
@@ -173,6 +197,7 @@ class ObservationTests(unittest.TestCase):
             data = recording(HDR, HDR)
             for item in data["samples"]:
                 item["output"]["modes"][1].update(changes)
+                item["render_status"]["last_frame"]["mode"].update(changes)
             code, text = evaluate(data, "--sequence", HDR)
             self.assertEqual(code, 1)
             self.assertIn("outside matrix", text)

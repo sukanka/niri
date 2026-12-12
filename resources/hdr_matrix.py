@@ -84,23 +84,33 @@ def observe(name, item):
             raise ValueError(f"sample does not match output {name}")
     if output is None:
         return Reading("unknown", "output absent")
-    if "current_mode" in output and output["current_mode"] is None:
+    frame = status.get("last_frame") if status else None
+    has_mode = isinstance(frame, dict) and "mode" in frame
+    if not has_mode and "current_mode" in output and output["current_mode"] is None:
         return Reading("skipped", "output disabled")
     modes = output.get("modes")
     index = output.get("current_mode")
     if not (isinstance(modes, list) and type(index) is int and 0 <= index < len(modes)):
         return Reading("unknown", "invalid or missing current_mode")
     mode = modes[index]
-    if not isinstance(mode, dict) or any(
-        type(mode.get(k)) is not int for k in ("width", "height", "refresh_rate")
-    ):
+    fields = ("width", "height", "refresh_rate")
+    if not isinstance(mode, dict) or any(type(mode.get(k)) is not int for k in fields):
         return Reading("unknown", "incomplete mode")
+    # outputs can already reflect a pending modeset. Older frames omit mode.
+    if has_mode:
+        submitted = frame["mode"]
+        if not isinstance(submitted, dict) or any(
+            type(submitted.get(k)) is not int or submitted[k] != mode[k] for k in fields
+        ):
+            return Reading(
+                "unknown", "mode mismatch between outputs and submitted frame"
+            )
     rate = mode["refresh_rate"]
     if (mode["width"], mode["height"]) != (3840, 2160) or rate not in RATES:
         return Reading(
             "skipped", f"{mode['width']}x{mode['height']} at {rate} mHz outside matrix"
         )
-    if status is None or not isinstance(status.get("last_frame"), dict):
+    if not isinstance(frame, dict):
         return Reading("unknown", "no submitted frame for this output")
     vrr = status.get("vrr_enabled")
     if type(vrr) is not bool or type(output.get("vrr_enabled")) is not bool:

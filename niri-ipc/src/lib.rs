@@ -1446,6 +1446,9 @@ pub struct OutputHdrDetails {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct OutputFrameStatus {
+    /// Output mode in effect when DRM accepted this frame, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
     /// Whether the frame used direct scanout rather than compositing the primary plane.
     pub direct_scanout: bool,
     /// The presentation mode used for the submission, if known, rather than a requested hint.
@@ -1484,7 +1487,7 @@ pub enum ScanoutFailureReason {
 }
 
 /// Output mode.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Mode {
     /// Width in physical pixels.
@@ -2565,6 +2568,18 @@ mod tests {
     }
 
     #[test]
+    fn render_status_legacy_frame_json() {
+        let wire = serde_json::json!({
+            "direct_scanout": true,
+            "presentation_mode": "VSync",
+            "scanout_failures": []
+        });
+        let frame: OutputFrameStatus = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(frame.mode, None);
+        assert_eq!(serde_json::to_value(frame).unwrap(), wire);
+    }
+
+    #[test]
     fn render_status_submitted_frame_json() {
         for mode in [OutputPresentationMode::VSync, OutputPresentationMode::Async] {
             let status = OutputRenderStatus {
@@ -2577,6 +2592,12 @@ mod tests {
                 hdr_signal: None,
                 hdr_details: None,
                 last_frame: Some(OutputFrameStatus {
+                    mode: Some(Mode {
+                        width: 3840,
+                        height: 2160,
+                        refresh_rate: 240_000,
+                        is_preferred: false,
+                    }),
                     direct_scanout: false,
                     presentation_mode: Some(mode),
                     scanout_failures: vec![
@@ -2590,6 +2611,12 @@ mod tests {
             };
             let wire = serde_json::to_value(Response::RenderStatus(vec![status.clone()])).unwrap();
             let frame = &wire["RenderStatus"][0]["last_frame"];
+            assert_eq!(
+                frame["mode"],
+                serde_json::json!({
+                    "width": 3840, "height": 2160, "refresh_rate": 240000, "is_preferred": false
+                })
+            );
             assert_eq!(
                 frame["presentation_mode"],
                 if mode == OutputPresentationMode::VSync {

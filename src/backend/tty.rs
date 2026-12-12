@@ -504,6 +504,7 @@ impl Surface {
 
 #[derive(Debug, Clone, Copy)]
 struct FrameRenderStatus {
+    mode: Option<niri_ipc::Mode>,
     direct_scanout: bool,
     presentation_mode: Option<PresentationMode>,
     vrr_enabled: Option<bool>,
@@ -542,6 +543,7 @@ impl FrameRenderStatus {
             }
         }
         Self {
+            mode: None,
             direct_scanout,
             presentation_mode: None,
             vrr_enabled: None,
@@ -554,6 +556,7 @@ impl FrameRenderStatus {
         use niri_ipc::ScanoutFailureReason as Reason;
 
         niri_ipc::OutputFrameStatus {
+            mode: self.mode,
             direct_scanout: self.direct_scanout,
             presentation_mode: self.presentation_mode.map(|mode| match mode {
                 PresentationMode::VSync => niri_ipc::OutputPresentationMode::VSync,
@@ -3389,12 +3392,7 @@ impl Tty {
                             current_mode = Some(idx);
                         }
 
-                        niri_ipc::Mode {
-                            width: m.size().0,
-                            height: m.size().1,
-                            refresh_rate: Mode::from(*m).refresh as u32,
-                            is_preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
-                        }
+                        ipc_mode(*m)
                     })
                     .collect();
 
@@ -3404,10 +3402,8 @@ impl Tty {
                         modes.insert(
                             0,
                             niri_ipc::Mode {
-                                width: crtc_mode.size().0,
-                                height: crtc_mode.size().1,
-                                refresh_rate: Mode::from(crtc_mode).refresh as u32,
                                 is_preferred: false,
+                                ..ipc_mode(crtc_mode)
                             },
                         );
                         current_mode = Some(0);
@@ -4346,6 +4342,16 @@ fn get_drm_property(
         .find_map(|(handle, value)| (handle == prop).then_some(value))
 }
 
+fn ipc_mode(mode: DrmMode) -> niri_ipc::Mode {
+    let (width, height) = mode.size();
+    niri_ipc::Mode {
+        width,
+        height,
+        refresh_rate: Mode::from(mode).refresh as u32,
+        is_preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+    }
+}
+
 fn refresh_interval(mode: DrmMode) -> Duration {
     let clock = mode.clock() as u64;
     let htotal = mode.hsync().2 as u64;
@@ -4965,6 +4971,8 @@ fn publish_committed_frame(output: &Output, surface: &mut Surface) {
     if let Some(frame) = surface.compositor.pending_frame() {
         OutputColorState::set_committed_frame(output, frame.user_data.color_description);
         let mut status = frame.user_data.render_status;
+        // The Wayland output and pending_mode() can already reflect a future modeset.
+        status.mode = Some(ipc_mode(surface.compositor.current_mode()));
         status.presentation_mode = Some(frame.presentation_mode);
         status.vrr_enabled = Some(surface.compositor.vrr_enabled());
         surface.last_frame_status = Some(status);
@@ -6787,6 +6795,33 @@ mod tests {
             );
             assert_eq!(input(&states).is_some(), visible);
         }
+    }
+
+    #[test]
+    fn render_status_preserves_submitted_mode_in_millihertz() {
+        let mut status = FrameRenderStatus::new(false, &Default::default(), None);
+        assert_eq!(status.to_ipc().mode, None);
+
+        let mode = super::DrmMode::from(drm_ffi::drm_mode_modeinfo {
+            hdisplay: 3840,
+            vdisplay: 2160,
+            clock: 1_186_812,
+            htotal: 4400,
+            vtotal: 2250,
+            vrefresh: 120,
+            type_: drm_ffi::DRM_MODE_TYPE_PREFERRED,
+            ..Default::default()
+        });
+        status.mode = Some(super::ipc_mode(mode));
+        assert_eq!(
+            status.to_ipc().mode,
+            Some(niri_ipc::Mode {
+                width: 3840,
+                height: 2160,
+                refresh_rate: 119_880,
+                is_preferred: true,
+            })
+        );
     }
 
     #[test]
