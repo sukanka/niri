@@ -979,6 +979,16 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: u64,
     },
+    /// Set a temporary HDR content hint for a mapped window.
+    SetWindowHdrContent {
+        /// Id of the window to update.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: u64,
+
+        /// Content type, or `auto` to clear the hint.
+        #[cfg_attr(feature = "clap", arg(value_enum))]
+        content: HdrContent,
+    },
     /// Reload the config file.
     ///
     /// Can be useful for scripts changing the config file, to avoid waiting the small duration for
@@ -1013,6 +1023,23 @@ fn deserialize_screenshot_hdr_path<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("screenshot path must be absolute"));
     }
     Ok(path)
+}
+
+/// Content type reported for the lifetime of a window mapping.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub enum HdrContent {
+    /// Clear the content hint.
+    #[default]
+    Auto,
+    /// Standard dynamic range content.
+    Sdr,
+    /// HDR10 content.
+    Hdr10,
+    /// Dolby Vision content.
+    DolbyVision,
 }
 
 /// Change in window or column size.
@@ -2374,6 +2401,36 @@ impl OutputAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_window_hdr_content_roundtrip() {
+        assert_eq!(HdrContent::default(), HdrContent::Auto);
+        for (expected, name) in [
+            (HdrContent::Auto, "auto"),
+            (HdrContent::Sdr, "sdr"),
+            (HdrContent::Hdr10, "hdr10"),
+            (HdrContent::DolbyVision, "dolby-vision"),
+        ] {
+            let wire = serde_json::json!({
+                "Action": {"SetWindowHdrContent": {"id": 42, "content": name}}
+            });
+            let request: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            let Request::Action(Action::SetWindowHdrContent { id, content }) = request else {
+                panic!("expected SetWindowHdrContent action");
+            };
+            assert_eq!((id, content), (42, expected));
+        }
+
+        for fields in [
+            serde_json::json!({"content": "dolby-vision"}),
+            serde_json::json!({"id": 42}),
+            serde_json::json!({"id": 42, "content": "dv"}),
+        ] {
+            let action = serde_json::json!({"SetWindowHdrContent": fields});
+            assert!(serde_json::from_value::<Action>(action).is_err());
+        }
+    }
 
     #[test]
     fn render_status_unknown_json() {

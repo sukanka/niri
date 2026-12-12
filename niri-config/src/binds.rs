@@ -7,7 +7,8 @@ use bitflags::bitflags;
 use knuffel::errors::DecodeError;
 use miette::miette;
 use niri_ipc::{
-    ColumnDisplay, LayoutSwitchTarget, PositionChange, SizeChange, WorkspaceReferenceArg,
+    ColumnDisplay, HdrContent, LayoutSwitchTarget, PositionChange, SizeChange,
+    WorkspaceReferenceArg,
 };
 use smithay::input::keyboard::keysyms::KEY_NoSymbol;
 use smithay::input::keyboard::xkb::{keysym_from_name, KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS};
@@ -387,6 +388,11 @@ pub enum Action {
     #[knuffel(skip)]
     UnsetWindowUrgent(u64),
     #[knuffel(skip)]
+    SetWindowHdrContent {
+        id: u64,
+        content: HdrContent,
+    },
+    #[knuffel(skip)]
     LoadConfigFile(#[knuffel(argument)] Option<String>),
     #[knuffel(skip)]
     MruAdvance {
@@ -735,6 +741,9 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ToggleWindowUrgent { id } => Self::ToggleWindowUrgent(id),
             niri_ipc::Action::SetWindowUrgent { id } => Self::SetWindowUrgent(id),
             niri_ipc::Action::UnsetWindowUrgent { id } => Self::UnsetWindowUrgent(id),
+            niri_ipc::Action::SetWindowHdrContent { id, content } => {
+                Self::SetWindowHdrContent { id, content }
+            }
             niri_ipc::Action::LoadConfigFile { path } => Self::LoadConfigFile(path),
         }
     }
@@ -1083,6 +1092,20 @@ impl FromStr for Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_hdr_content_is_ipc_only() {
+        let content = HdrContent::DolbyVision;
+        let ipc = niri_ipc::Action::SetWindowHdrContent { id: 42, content };
+        assert_eq!(
+            Action::from(ipc),
+            Action::SetWindowHdrContent { id: 42, content }
+        );
+        assert!(crate::Config::parse_mem(
+            r#"binds { Mod+H { set-window-hdr-content "dolby-vision" id=42; }; }"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn parse_xf86_screensaver() {

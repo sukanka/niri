@@ -53,6 +53,9 @@ pub struct Mapped {
     /// Unique ID of this `Mapped`.
     id: MappedId,
 
+    /// IPC hint scoped to this mapping, independent of window rules.
+    hdr_content: niri_ipc::HdrContent,
+
     /// Credentials of the process that created the Wayland connection.
     credentials: Option<Credentials>,
 
@@ -280,6 +283,7 @@ impl Mapped {
         let mut rv = Self {
             window,
             id: MappedId::next(),
+            hdr_content: niri_ipc::HdrContent::default(),
             credentials,
             pre_commit_hook: hook,
             rules,
@@ -360,6 +364,18 @@ impl Mapped {
 
     pub fn id(&self) -> MappedId {
         self.id
+    }
+
+    pub(crate) fn hdr_content(&self) -> niri_ipc::HdrContent {
+        self.hdr_content
+    }
+
+    pub(crate) fn set_hdr_content(&mut self, content: niri_ipc::HdrContent) -> bool {
+        if self.hdr_content() == content {
+            return false;
+        }
+        self.hdr_content = content;
+        true
     }
 
     pub fn credentials(&self) -> Option<&Credentials> {

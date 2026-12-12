@@ -709,8 +709,11 @@ impl State {
             return;
         }
 
-        if let Some(touch) = self.niri.seat.get_touch() {
-            touch.cancel(self);
+        // Background players can report content changes during a touch gesture.
+        if !matches!(action, Action::SetWindowHdrContent { .. }) {
+            if let Some(touch) = self.niri.seat.get_touch() {
+                touch.cancel(self);
+            }
         }
 
         match action {
@@ -2420,6 +2423,18 @@ impl State {
                     window.set_urgent(false);
                 }
                 self.niri.queue_redraw_all();
+            }
+            Action::SetWindowHdrContent { id, content } => {
+                let mut redraw = None;
+                self.niri.layout.with_windows_mut(|window, output| {
+                    if window.id().get() == id && window.set_hdr_content(content) {
+                        redraw = output.cloned();
+                    }
+                });
+                // A window being dragged can still reference a disconnected output.
+                if let Some(output) = redraw.filter(|output| self.niri.output_exists(output)) {
+                    self.niri.queue_redraw(&output);
+                }
             }
             Action::LoadConfigFile(path) => {
                 if let Some(watcher) = &self.niri.config_file_watcher {
@@ -4932,6 +4947,8 @@ fn allowed_when_locked(action: &Action) -> bool {
             | Action::PowerOnMonitors
             | Action::SwitchLayout(_)
             | Action::ToggleKeyboardShortcutsInhibit
+            // Players may change tracks while locked and only report changes once.
+            | Action::SetWindowHdrContent { .. }
     )
 }
 

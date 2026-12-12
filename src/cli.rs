@@ -148,6 +148,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn set_window_hdr_content_command() {
+        use niri_ipc::HdrContent;
+
+        let parse = |args: &[&str]| {
+            let command = ["niri", "msg", "action", "set-window-hdr-content"];
+            Cli::try_parse_from(command.into_iter().chain(args.iter().copied()))
+        };
+        for (name, expected) in [
+            ("auto", HdrContent::Auto),
+            ("sdr", HdrContent::Sdr),
+            ("hdr10", HdrContent::Hdr10),
+            ("dolby-vision", HdrContent::DolbyVision),
+        ] {
+            let cli = parse(&["--id", "42", name]).unwrap();
+            let Some(Sub::Msg {
+                msg:
+                    Msg::Action {
+                        action: Action::SetWindowHdrContent { id, content },
+                    },
+                ..
+            }) = cli.subcommand
+            else {
+                panic!("expected set-window-hdr-content command");
+            };
+            assert_eq!((id, content), (42, expected));
+        }
+
+        assert!(parse(&["dolby-vision"]).is_err());
+        assert!(parse(&["--id", "42"]).is_err());
+        assert!(parse(&["--id", "42", "dv"]).is_err());
+    }
+
+    #[test]
     fn render_status_command() {
         for args in [
             vec!["niri", "msg", "render-status"],
