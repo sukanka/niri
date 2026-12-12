@@ -1,6 +1,7 @@
 """Run offline with python3 -B resources/test_dovi_probe.py."""
 
 import json
+import socket
 import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -131,6 +132,211 @@ class SourceTests(unittest.TestCase):
         self.assertIn("requested signal=unknown", nested)
         self.assertIn("Physical HDMI signal, format and bit depth: unknown", text)
 
+    def test_hdmi_link_modes(self):
+        link = {"hdmi_requested_format": "RGB 4:4:4", "hdmi_requested_bpc": 12}
+        automatic = {
+            **link,
+            "hdmi_link_mode": "automatic",
+            "hdmi_link_fallback_reason": "Explicit request rejected",
+        }
+        explicit = {**link, "hdmi_link_mode": "explicit"}
+        output = StringIO()
+        with redirect_stdout(output):
+            dovi_probe.report_status(
+                [
+                    {"name": "HDMI-A-1", "hdr_details": automatic},
+                    {"name": "HDMI-A-2", "hdr_details": explicit},
+                ]
+            )
+        first, second = output.getvalue().split("Output HDMI-A-2")
+        self.assertIn("HDMI request: automatic", first)
+        self.assertNotIn("RGB", first)
+        self.assertNotIn("bpc=", first)
+        self.assertIn("HDMI link fallback: Explicit request rejected", first)
+        self.assertIn("HDMI request: explicit format=RGB 4:4:4 bpc=12", second)
+
+
+def mpv_reply(number, data=None, error="success"):
+    reply = {"request_id": number, "error": error, "data": data}
+    return json.dumps(reply).encode() + b"\n"
+
+
+class MpvTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch("socket.socket")
+        self.socket = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.sock = self.socket.return_value.__enter__.return_value
+
+    def test_mpv_with_render_status(self):
+        target = {"colormatrix": "rgb", "primaries": "bt.2020", "gamma": "pq"}
+        reply = mpv_reply(2, target)
+        self.sock.recv.side_effect = [
+            b'{"event":"file-loaded","path":"private.mkv"}\n' + reply[:12],
+            reply[12:] + mpv_reply(99, "ignore") + mpv_reply(4, ["HDMI-A-1"]),
+            mpv_reply(1, {**target, "colormatrix": "dolbyvision"})
+            + mpv_reply(3, "source-dynamic")
+            + mpv_reply(5, {**target, "colormatrix": "dolbyvision"})
+            + mpv_reply(6, 8)
+            + mpv_reply(7, 4),
+        ]
+        status = [
+            {
+                "name": "HDMI-A-1",
+                "hdr_signal": "ll-dv",
+                "hdr_details": {
+                    "target_peak_luminance": 578,
+                    "reference_luminance": 300,
+                    "dolby_vision_gamut_advertised": True,
+                    "fullscreen_hdr_input": {
+                        "transfer": "PQ",
+                        "primaries": "BT.2020",
+                        "reference_luminance": 203,
+                        "peak_luminance": 391,
+                        "tone_mapping": False,
+                    },
+                },
+            }
+        ]
+        status.append({"name": "eDP-1", "hdr_signal": "hdr10"})
+        output = StringIO()
+        with (
+            patch("sys.stdin", StringIO(json.dumps(status))),
+            patch("subprocess.run") as run,
+            redirect_stdout(output),
+        ):
+            dovi_probe.main(["--mpv-socket", "mpv.sock", "--render-status", "-"])
+            run.assert_not_called()
+        self.socket.assert_called_once_with(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect.assert_called_once_with("mpv.sock")
+        requests = b"".join(call.args[0] for call in self.sock.sendall.call_args_list)
+        self.assertEqual(
+            [json.loads(line)["command"] for line in requests.splitlines()],
+            [
+                ["get_property", "video-params"],
+                ["get_property", "video-target-params"],
+                ["get_property", "target-colorspace-hint-mode"],
+                ["get_property", "display-names"],
+                ["get_property", "video-out-params"],
+                ["get_property", "current-tracks/video/dolby-vision-profile"],
+                ["get_property", "current-tracks/video/dolby-vision-level"],
+            ],
+        )
+        text = output.getvalue()
+        self.assertNotIn("private.mkv", text)
+        self.assertIn("mpv Video (video-params): matrix=dolbyvision", text)
+        self.assertIn(
+            "mpv Display (video-target-params): matrix=rgb primaries=bt.2020 gamma=pq",
+            text,
+        )
+        self.assertIn("target-colorspace-hint-mode=source-dynamic", text)
+        self.assertIn("display-names=HDMI-A-1", text)
+        self.assertIn("track declares Dolby Vision Profile 8, level 4", text)
+        self.assertIn("Matched mpv to one niri output", text)
+        self.assertNotIn("eDP-1", text)
+        self.assertIn("RGB + BT.2020 + PQ target is compatible", text)
+        self.assertIn("do not prove RPU/EL processing or DV on the wire", text)
+        self.assertIn("committed signal=ll-dv", text)
+        self.assertIn("DV target gamut advertised=True", text)
+        self.assertIn("Output reference=300 peak=578", text)
+        self.assertIn(
+            "Fullscreen Wayland input: BT.2020 PQ reference=203 peak=391", text
+        )
+        self.assertIn("compositor tone mapping=False", text)
+
+    def test_socket_only_unavailable_and_malformed_properties(self):
+        self.sock.recv.return_value = (
+            mpv_reply(1, error="property unavailable")
+            + mpv_reply(2, {"colormatrix": [], "gamma": "https://private.example/"})
+            + mpv_reply(3, "private.mkv", error="property not found")
+            + mpv_reply(4, ["private.mkv", None])
+            + mpv_reply(5, error="property unavailable")
+            + mpv_reply(6, error="property not found")
+            + mpv_reply(7, error="property not found")
+        )
+        output = StringIO()
+        with redirect_stdout(output):
+            dovi_probe.main(["--mpv-socket", "mpv.sock"])
+        text = output.getvalue()
+        self.assertNotIn("private", text)
+        self.assertEqual(
+            text.count("matrix=unknown primaries=unknown gamma=unknown"), 2
+        )
+        self.assertIn("target-colorspace-hint-mode=unknown", text)
+        self.assertIn("transfer function unavailable", text)
+        self.assertNotIn("RGB + BT.2020 + PQ", text)
+
+    def test_sdr_target_and_hdr10_base_are_not_reported_as_dolby_vision(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            dovi_probe.report_mpv(
+                {
+                    "video-params": {"colormatrix": "bt.2020-ncl", "gamma": "pq"},
+                    "video-target-params": {"colormatrix": "rgb", "gamma": "srgb"},
+                }
+            )
+        text = output.getvalue()
+        self.assertIn("matrix alone cannot establish", text)
+        self.assertIn("SDR target", text)
+        self.assertNotIn("compatible with", text)
+
+    def test_track_declaration_and_filtered_pixels_are_separate(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            dovi_probe.report_mpv(
+                {
+                    "current-tracks/video/dolby-vision-profile": 7,
+                    "video-params": {"colormatrix": "bt.2020-ncl", "gamma": "pq"},
+                    "video-out-params": {"colormatrix": "rgb", "gamma": "pq"},
+                }
+            )
+        text = output.getvalue()
+        self.assertIn("track declares Dolby Vision Profile 7", text)
+        self.assertIn("After filters (video-out-params): matrix=rgb", text)
+        self.assertNotIn("identifies the video input as Dolby Vision", text)
+
+    def test_ambiguous_display_names_do_not_select_an_output(self):
+        status = [{"name": "eDP-1"}, {"name": "HDMI-A-1", "hdr_signal": "ll-dv"}]
+        for names in (None, ["unknown"], ["eDP-1", "HDMI-A-1"]):
+            output = StringIO()
+            with redirect_stdout(output):
+                dovi_probe.report_status(status, {"display-names": names})
+            self.assertIn("No unique mpv output match", output.getvalue())
+            self.assertIn("Output eDP-1", output.getvalue())
+            self.assertIn("Output HDMI-A-1", output.getvalue())
+
+    def test_socket_timeout_preserves_output_diagnostics(self):
+        self.sock.connect.side_effect = TimeoutError("timed out")
+        output, errors = StringIO(), StringIO()
+        with (
+            patch("sys.stdin", StringIO('[{"name":"HDMI-A-1"}]')),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+            self.assertRaises(SystemExit),
+        ):
+            dovi_probe.main(["--mpv-socket", "mpv.sock", "--render-status", "-"])
+        self.assertIn("Output HDMI-A-1", output.getvalue())
+        self.assertIn("mpv IPC query failed", errors.getvalue())
+
+    def test_bad_ipc_is_bounded_and_does_not_echo_input(self):
+        for response in (b"", b"[]\n", b"private.mkv\n", b"\xff\n", b"x" * 8192):
+            self.sock.recv.return_value = response
+            errors = StringIO()
+            with redirect_stderr(errors), self.assertRaises(SystemExit) as error:
+                dovi_probe.main(["--mpv-socket", "mpv.sock"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("mpv IPC", errors.getvalue())
+            self.assertNotIn("private", errors.getvalue())
+
+    def test_events_do_not_reset_deadline(self):
+        self.sock.recv.return_value = b'{"event":"tick"}\n'
+        with (
+            patch("time.monotonic", side_effect=[0, 0, 10]),
+            self.assertRaises(TimeoutError),
+        ):
+            dovi_probe.read_mpv("mpv.sock")
+        self.sock.recv.assert_called_once()
+
 
 class ProbeTests(unittest.TestCase):
     @patch("subprocess.run")
@@ -153,6 +359,21 @@ class ProbeTests(unittest.TestCase):
             dovi_probe.probe(path, 0)
             self.assertNotIn("-read_intervals", run.call_args.args[0])
             self.assertNotIn(":frame=", " ".join(run.call_args.args[0]))
+
+    @patch("subprocess.run")
+    def test_ffprobe_errors_do_not_print_media_paths(self, run):
+        run.return_value = subprocess.CompletedProcess(
+            [], 1, b"", b"private.mkv failed"
+        )
+        errors = StringIO()
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            redirect_stderr(errors),
+            self.assertRaises(SystemExit),
+        ):
+            dovi_probe.main(["private.mkv"])
+        self.assertIn("ffprobe failed", errors.getvalue())
+        self.assertNotIn("private", errors.getvalue())
 
     def test_invalid_inputs(self):
         for data, options in [

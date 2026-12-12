@@ -1,12 +1,27 @@
 #!/usr/bin/env python3
-"""Inspect Dolby Vision source metadata and an optional niri render-status snapshot."""
+"""Compare Dolby Vision source metadata, mpv color tags and niri render status."""
 
 import argparse
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+MPV_PROPERTIES = (
+    "video-params",
+    "video-target-params",
+    "target-colorspace-hint-mode",
+    "display-names",
+    "video-out-params",
+    "current-tracks/video/dolby-vision-profile",
+    "current-tracks/video/dolby-vision-level",
+)
+MPV_TIMEOUT = 2.0
+MPV_MAX_BYTES = 64 * 1024
 
 
 def probe(path, limit):
@@ -40,9 +55,8 @@ def probe(path, limit):
         env=env,
     )
     if result.returncode:
-        raise ValueError(
-            f"ffprobe failed: {result.stderr[:500].decode(errors='replace')!r}"
-        )
+        # ffprobe diagnostics can contain media paths and URLs.
+        raise ValueError(f"ffprobe failed with exit status {result.returncode}")
     if result.stderr:
         print("ffprobe reported errors. The sample may be incomplete.", file=sys.stderr)
     return json.loads(result.stdout)
@@ -153,8 +167,119 @@ def report_source(data, limit):
             print("  Frame RPU and DV metadata unknown (no frames sampled)")
 
 
-def report_status(outputs):
-    for output in objects(outputs):
+def read_mpv(path):
+    pending = dict(enumerate(MPV_PROPERTIES, 1))
+    values = {}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(MPV_TIMEOUT)
+        sock.connect(path)
+        for number, name in pending.items():
+            request = {"command": ["get_property", name], "request_id": number}
+            sock.sendall(json.dumps(request).encode() + b"\n")
+
+        # Events and partial lines share the same byte budget and deadline as replies.
+        deadline = time.monotonic() + MPV_TIMEOUT
+        remaining = MPV_MAX_BYTES
+        buffer = b""
+        while pending:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError("mpv IPC timed out")
+            if remaining <= 0:
+                raise ValueError("mpv IPC response too large")
+            sock.settimeout(timeout)
+            chunk = sock.recv(min(8192, remaining))
+            if not chunk:
+                raise ValueError("mpv IPC closed before all replies arrived")
+            remaining -= len(chunk)
+            *lines, buffer = (buffer + chunk).split(b"\n")
+            for line in lines:
+                try:
+                    reply = json.loads(line.decode())
+                except (ValueError, RecursionError):
+                    raise ValueError("invalid mpv IPC JSON") from None
+                if not isinstance(reply, dict):
+                    raise TypeError("expected an mpv IPC object")
+                number = reply.get("request_id")
+                if "event" in reply or type(number) is not int or number not in pending:
+                    continue
+                name = pending.pop(number)
+                if reply.get("error") == "success":
+                    values[name] = reply.get("data")
+    return values
+
+
+def mpv_tag(value):
+    # Only show short color and output identifiers, not paths, URLs or raw IPC text.
+    if (
+        isinstance(value, str)
+        and len(value) <= 64
+        and re.fullmatch(r"[\w+ -]+(?:\.\d+(?:-[\w-]+)?)?", value, re.ASCII)
+    ):
+        return value
+    return "unknown"
+
+
+def mpv_colors(params):
+    if not isinstance(params, dict):
+        params = {}
+    return (
+        mpv_tag(params.get("colormatrix", params.get("matrix"))),
+        mpv_tag(params.get("primaries")),
+        mpv_tag(params.get("gamma")),
+    )
+
+
+def report_mpv(data):
+    video = mpv_colors(data.get("video-params"))
+    target = mpv_colors(data.get("video-target-params"))
+    rows = [("Video (video-params)", video)]
+    if isinstance(data.get("video-out-params"), dict):
+        filtered = mpv_colors(data["video-out-params"])
+        if filtered != video:
+            rows.append(("After filters (video-out-params)", filtered))
+    rows.append(("Display (video-target-params)", target))
+    for label, (matrix, primaries, gamma) in rows:
+        print(f"mpv {label}: matrix={matrix} primaries={primaries} gamma={gamma}")
+    print(
+        f"  target-colorspace-hint-mode={mpv_tag(data.get('target-colorspace-hint-mode'))}"
+    )
+    names = data.get("display-names")
+    if isinstance(names, list) and names:
+        print("  display-names=" + ", ".join(map(mpv_tag, names[:16])))
+    profile = data.get("current-tracks/video/dolby-vision-profile")
+    if type(profile) is int and profile > 0:
+        level = data.get("current-tracks/video/dolby-vision-level")
+        suffix = f", level {level}" if type(level) is int else ""
+        print(f"mpv track declares Dolby Vision Profile {profile}{suffix}.")
+    if video[0] == "dolbyvision":
+        print("mpv identifies the video input as Dolby Vision.")
+    elif video[0] != "unknown":
+        print("The input matrix alone cannot establish Dolby Vision processing.")
+    if target == ("rgb", "bt.2020", "pq"):
+        print("An RGB + BT.2020 + PQ target is compatible with both LLDV and HDR10.")
+    elif target[2] == "pq":
+        print("mpv reports a PQ HDR target.")
+    elif target[2] in ("srgb", "bt.1886", "gamma2.2", "gamma2.4"):
+        print("mpv reports an SDR target. Check the player and Wayland color settings.")
+    elif target[2] == "unknown":
+        print("mpv display transfer function unavailable.")
+    print("mpv Display describes the render target. HDMI signalling is separate.")
+
+
+def report_status(outputs, mpv=None):
+    outputs = objects(outputs)
+    if mpv is not None:
+        names = mpv.get("display-names")
+        matches = []
+        if isinstance(names, list) and len(names) == 1 and isinstance(names[0], str):
+            matches = [o for o in outputs if o.get("name") == names[0]]
+        if len(matches) == 1:
+            print("Matched mpv to one niri output.")
+            outputs = matches
+        else:
+            print("No unique mpv output match. Showing all niri outputs separately.")
+    for output in outputs:
         details = output.get("hdr_details")
         if details is None:
             details = {}
@@ -165,10 +290,41 @@ def report_status(outputs):
         )
         print(f"  DRM committed signal={field(output, 'hdr_signal')}")
         print(f"  Config requested signal={field(details, 'requested_signal')}")
-        print(
-            f"  HDMI request: format={field(details, 'hdmi_requested_format')} "
-            f"bpc={field(details, 'hdmi_requested_bpc')}"
-        )
+        if "dolby_vision_gamut_advertised" in details:
+            print(
+                f"  DV target gamut advertised={field(details, 'dolby_vision_gamut_advertised')}"
+            )
+        if details.get("target_peak_luminance"):
+            print(
+                f"  Output reference={field(details, 'reference_luminance')} "
+                f"peak={field(details, 'target_peak_luminance')} cd/m²"
+            )
+        hdr = details.get("fullscreen_hdr_input")
+        if isinstance(hdr, dict):
+            print(
+                f"  Fullscreen Wayland input: {field(hdr, 'primaries')} {field(hdr, 'transfer')} "
+                f"reference={field(hdr, 'reference_luminance')} "
+                f"peak={field(hdr, 'peak_luminance')} cd/m² "
+                f"compositor tone mapping={field(hdr, 'tone_mapping')}"
+            )
+        mode = details.get("hdmi_link_mode")
+        if mode == "automatic":
+            print("  HDMI request: automatic (driver chooses format and bit depth)")
+        elif (
+            mode == "explicit"
+            or details.get("hdmi_requested_format")
+            or details.get("hdmi_requested_bpc")
+        ):
+            prefix = "explicit " if mode == "explicit" else ""
+            print(
+                f"  HDMI request: {prefix}format={field(details, 'hdmi_requested_format')} "
+                f"bpc={field(details, 'hdmi_requested_bpc')}"
+            )
+        reason = details.get("hdmi_link_fallback_reason")
+        if isinstance(reason, str) and reason:
+            print(
+                f"  HDMI link fallback: {field(details, 'hdmi_link_fallback_reason')}"
+            )
         if details.get("fallback_reason"):
             print(f"  Fallback: {field(details, 'fallback_reason')}")
     print("Physical HDMI signal, format and bit depth: unknown")
@@ -182,7 +338,7 @@ def main(argv=None):
             "Compare a known reference clip and measure the HDMI link separately."
         ),
     )
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group()
     source.add_argument(
         "media", nargs="?", type=Path, help="local MP4/MOV, MKV, TS or HEVC file"
     )
@@ -190,6 +346,11 @@ def main(argv=None):
         "--ffprobe-json",
         metavar="FILE",
         help="saved streams and optional frames, or - for stdin",
+    )
+    parser.add_argument(
+        "--mpv-socket",
+        metavar="PATH",
+        help="read color tags from a running mpv's local IPC socket (no media required)",
     )
     parser.add_argument(
         "--render-status",
@@ -203,24 +364,38 @@ def main(argv=None):
         help="frame limit per stream, 0 to disable (default 32, max 256)",
     )
     args = parser.parse_args(argv)
+    if not (args.media or args.ffprobe_json or args.mpv_socket):
+        parser.error("provide media, --ffprobe-json or --mpv-socket")
     if not 0 <= args.frames <= 256:
         parser.error("--frames must be between 0 and 256")
     if args.ffprobe_json == args.render_status == "-":
         parser.error("only one JSON input can use stdin")
     try:
-        data = (
-            read_json(args.ffprobe_json)
-            if args.ffprobe_json is not None
-            else probe(args.media, args.frames)
-        )
-        report_source(data, args.frames)
+        if args.ffprobe_json is not None:
+            report_source(read_json(args.ffprobe_json), args.frames)
+        elif args.media is not None:
+            report_source(probe(args.media, args.frames), args.frames)
+        mpv = None
+        if args.mpv_socket:
+            try:
+                mpv = read_mpv(args.mpv_socket)
+            except (OSError, TypeError, ValueError) as error:
+                if args.render_status:
+                    report_status(read_json(args.render_status))
+                parser.error(f"mpv IPC query failed ({error})")
+            report_mpv(mpv)
         if args.render_status:
-            report_status(read_json(args.render_status))
-    except (OSError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
+            report_status(read_json(args.render_status), mpv)
+    except subprocess.TimeoutExpired:
+        parser.error("ffprobe timed out")
+    except OSError as error:
+        parser.error(error.strerror or str(error))
+    except (TypeError, ValueError) as error:
         parser.error(str(error))
+    if args.media or args.ffprobe_json:
+        print("A short sample can miss metadata.")
     print(
-        "niri ll-dv is experimental output signalling. A sample can miss metadata.\n"
-        "Metadata, player libraries and TV badges cannot confirm DV decoding or certification."
+        "File metadata and color tags do not prove RPU/EL processing or DV on the wire."
     )
 
 
