@@ -299,6 +299,51 @@ class ProbeTests(unittest.TestCase):
                 self.assertIn(f"reports {actual} bpc", warning)
                 self.assertIn(warning, output.getvalue())
 
+    def test_actual_depths_outside_the_declaration_are_mismatches(self):
+        for advertised in (10, 12):
+            for actual in (6, 8, 16):
+                edid = EDID + DV.replace("12 bit", f"{advertised} bit")
+                link = {"chroma": "4:4:4", "bpc": actual}
+                with patch.object(probe, "physical_link", return_value=link):
+                    code, report = self.cli(connector(), edid)
+                self.assertEqual((code, report["check"]["status"]), (0, "ok"))
+                self.assertEqual(
+                    report["dv_444_check"],
+                    {
+                        "status": "mismatch",
+                        "advertised_bpc": advertised,
+                        "actual_bpc": actual,
+                    },
+                )
+                output = StringIO()
+                with redirect_stdout(output):
+                    probe.show(report)
+                (warning,) = report["warnings"]
+                self.assertIn(f"EDID advertises {advertised} bpc", warning)
+                self.assertIn(f"reports {actual} bpc", warning)
+                self.assertIn(warning, output.getvalue())
+                self.assertNotIn("matches the EDID", output.getvalue())
+
+    def test_requested_link_fields_are_not_depth_evidence(self):
+        self.row["hdr_details"].update(
+            hdmi_link_mode="explicit",
+            hdmi_requested_format="RGB 4:4:4",
+            hdmi_requested_bpc=12,
+        )
+        for actual, expected in ((None, "unknown"), (8, "mismatch"), (12, "match")):
+            link = {"chroma": "4:4:4", "bpc": actual}
+            with patch.object(probe, "physical_link", return_value=link):
+                code, report = self.cli(connector(), EDID + DV)
+            self.assertEqual((code, report["check"]["status"]), (0, "ok"))
+            self.assertEqual(report["dv_444_check"]["status"], expected)
+            output = StringIO()
+            with redirect_stdout(output):
+                probe.show(report)
+            if expected == "match":
+                self.assertIn("matches the EDID", output.getvalue())
+            else:
+                self.assertNotIn("matches the EDID", output.getvalue())
+
     def test_no_comparison_without_confirmed_lldv_and_444_depth(self):
         link = {"chroma": "4:4:4", "bpc": 10}
         for edid, physical in (
@@ -310,7 +355,10 @@ class ProbeTests(unittest.TestCase):
             (DV, dict(link, chroma="4:2:2")),
             (DV, dict(link, chroma="4:2:0")),
             (DV, dict(link, bpc=None)),
-            (DV, dict(link, bpc=8)),
+            (DV, dict(link, bpc=0)),
+            (DV, dict(link, bpc=-1)),
+            (DV, dict(link, bpc=True)),
+            (DV, dict(link, bpc="12")),
         ):
             with patch.object(probe, "physical_link", return_value=physical):
                 code, report = self.cli(connector(), edid)

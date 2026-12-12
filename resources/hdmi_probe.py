@@ -238,13 +238,16 @@ def parse_edid(text):
 def check_dv_444(signal, check, edid, physical):
     advertised = edid.get("dv_444_bpc")
     actual = physical.get("bpc")
+    # A concrete link depth below or above the advertised one is a mismatch,
+    # including 6 or 8 bpc. Only missing or invalid evidence stays unknown.
     if (
         signal != "ll-dv"
         or check["status"] != "ok"
         or edid.get("dv_low_latency_hdmi") is not True
         or advertised not in (10, 12)
         or physical.get("chroma") != "4:4:4"
-        or actual not in (10, 12)
+        or type(actual) is not int
+        or actual <= 0
     ):
         return {"status": "unknown"}
     return {

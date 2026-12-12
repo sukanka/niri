@@ -140,6 +140,50 @@ def readback_status(data, node, mode, vrr, signal, link):
     return evidence, issues
 
 
+def dv_444_status(item, reading):
+    """Classify the DV EDID 4:4:4 depth without affecting the signalling verdict.
+
+    Recordings from before the EDID fields existed, or without a physical link
+    readback, stay unverified. A requested link such as "RGB 4:4:4 12 bpc" is
+    never evidence of the actual depth.
+    """
+    status = as_dict(item.get("render_status"))
+    if status.get("hdr_signal") != "ll-dv":
+        return {"status": "n/a"}
+    readback = item.get("readback")
+    if not isinstance(readback, dict):
+        return {"status": "unverified", "reason": "no HDMI readback"}
+    check = as_dict(readback.get("check")).get("status")
+    edid = as_dict(readback.get("edid"))
+    physical = as_dict(readback.get("physical"))
+    if as_dict(readback.get("niri")).get("committed_signal") != "ll-dv":
+        return {"status": "unverified", "reason": "readback signal not LL-DV"}
+    if not any(key.startswith("dv_") for key in edid):
+        return {"status": "unverified", "reason": "DV EDID capability not recorded"}
+    advertised = edid.get("dv_444_bpc")
+    actual = physical.get("bpc")
+    if check != "ok":
+        return {"status": "unverified", "reason": "DRM signalling unconfirmed"}
+    if edid.get("dv_low_latency_hdmi") is not True:
+        return {"status": "unverified", "reason": "low-latency HDMI DV unconfirmed"}
+    if advertised not in (10, 12):
+        return {"status": "unverified", "reason": "DV EDID depth not declared"}
+    if physical.get("chroma") != "4:4:4":
+        return {"status": "unverified", "reason": "4:4:4 chroma unconfirmed"}
+    if type(actual) is not int or actual <= 0:
+        return {"status": "unverified", "reason": "link bit depth unconfirmed"}
+    if reading.warning or reading.state not in MATRIX:
+        return {
+            "status": "unverified",
+            "reason": "sample does not confirm the output state",
+        }
+    return {
+        "status": "match" if advertised == actual else "mismatch",
+        "advertised_bpc": advertised,
+        "actual_bpc": actual,
+    }
+
+
 def observe(name, item, readback=False):
     output = item.get("output")
     status = item.get("render_status")
@@ -258,6 +302,8 @@ def report(name, captures, expected, readback=False):
     switches = Counter()
     stable_switches = Counter()
     gaps = Counter()
+    dv = Counter()
+    dv_notes = Counter()
     node = None
     sources = set()
     previous_verified = False
@@ -269,6 +315,11 @@ def report(name, captures, expected, readback=False):
         samples = recording.get("samples")
         if not isinstance(samples, list) or not samples:
             raise ValueError(f"recording {number} has no samples")
+        # Partial recordings must not silently downgrade individual runs to IPC only.
+        require_readback = readback or any(
+            isinstance(item, dict) and "readback" in item for item in samples
+        )
+        readings = []
         for item in samples:
             if not isinstance(item, dict) or type(item.get("time_ns")) is not int:
                 raise ValueError("missing sample timestamp")
@@ -282,11 +333,22 @@ def report(name, captures, expected, readback=False):
                 )
             node = current or node
             sources.add("readback" in item)
+            reading = observe(name, item, require_readback)
+            readings.append(reading)
+            result = dv_444_status(item, reading)
+            kind = result["status"]
+            if kind != "n/a":
+                dv[kind] += 1
+            if kind == "mismatch":
+                note = (
+                    "LLDV 4:4:4 bit depth mismatch: EDID advertises "
+                    f"{result['advertised_bpc']} bpc, link reports {result['actual_bpc']} bpc"
+                )
+                dv_notes["warning", note] += 1
+            elif kind == "unverified":
+                dv_notes[kind, result["reason"]] += 1
 
-        # Partial recordings must not silently downgrade individual runs to IPC only.
-        require_readback = readback or any("readback" in item for item in samples)
         first = True
-        readings = (observe(name, item, require_readback) for item in samples)
         for reading, group in groupby(readings):
             count = sum(1 for _ in group)
             state = reading.state
@@ -327,6 +389,14 @@ def report(name, captures, expected, readback=False):
         row = rows[state]
         summary = " ".join(f"{key}={value}" for key, value in row.items())
         print(f"  {state:<18} {summary or 'skipped (no sample)'}")
+    if dv:
+        print("DV EDID 4:4:4 bit depth (independent of the DRM signalling verdict)")
+        print(
+            f"  match={dv['match']} mismatch={dv['mismatch']} "
+            f"unverified={dv['unverified']} samples"
+        )
+        for (kind, note), count in dv_notes.items():
+            print(f"  {kind} x{count}: {note}")
     print(f"Observed switches={sum(switches.values())} within recordings")
     for (start, end), count in switches.items():
         confirmed = stable_switches[start, end]

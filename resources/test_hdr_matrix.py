@@ -86,6 +86,20 @@ def driver_recording(*states):
     return data
 
 
+def dv_recording(advertised, actual, *states):
+    data = driver_recording(*states)
+    for item in data["samples"]:
+        item["readback"]["edid"] = {
+            "dv_version": 2,
+            "dv_low_latency": True,
+            "dv_low_latency_hdmi": True,
+            "dv_444_supported": True,
+            "dv_444_bpc": advertised,
+        }
+        item["readback"]["physical"]["bpc"] = actual
+    return data
+
+
 def run(*args):
     out = StringIO()
     with redirect_stdout(out):
@@ -409,6 +423,91 @@ class ReadbackTests(unittest.TestCase):
         for item in data["samples"]:
             del item["render_status"]["scanout_node"]
             self.assertIn("scanout_node", matrix.observe(NAME, item).warning)
+
+    def test_dv_edid_depth_mismatch_is_reported_without_changing_signalling(self):
+        data = dv_recording(12, 8, DV, DV)
+        code, text = evaluate(data, "--readback", "--sequence", DV)
+        self.assertEqual(code, 0)
+        self.assertIn("DV EDID 4:4:4 bit depth (independent", text)
+        self.assertIn("match=0 mismatch=2 unverified=0 samples", text)
+        self.assertIn(
+            "warning x2: LLDV 4:4:4 bit depth mismatch: EDID advertises 12 bpc, "
+            "link reports 8 bpc",
+            text,
+        )
+        self.assertIn("PASS 1 stable step", text)
+
+    def test_dv_edid_depth_match_differs_from_unverified_evidence(self):
+        data = dv_recording(12, 12, DV, DV)
+        code, text = evaluate(data, "--readback", "--sequence", DV)
+        self.assertEqual(code, 0)
+        self.assertIn("match=2 mismatch=0 unverified=0 samples", text)
+        self.assertNotIn("LLDV 4:4:4 bit depth mismatch", text)
+        for actual in (None, 0):
+            data = dv_recording(12, actual, DV, DV)
+            code, text = evaluate(data, "--readback", "--sequence", DV)
+            self.assertEqual(code, 0)
+            self.assertIn("match=0 mismatch=0 unverified=2 samples", text)
+            self.assertIn("unverified x2: link bit depth unconfirmed", text)
+
+    def test_legacy_or_explicit_request_records_are_not_dv_passes(self):
+        data = driver_recording(DV, DV)
+        code, text = evaluate(data, "--readback", "--sequence", DV)
+        self.assertEqual(code, 0)
+        self.assertIn("match=0 mismatch=0 unverified=2 samples", text)
+        self.assertIn("unverified x2: DV EDID capability not recorded", text)
+        for actual, phrase in (
+            (None, "unverified x2: link bit depth unconfirmed"),
+            (8, "warning x2: LLDV 4:4:4 bit depth mismatch"),
+        ):
+            data = dv_recording(12, actual, DV, DV)
+            for item in data["samples"]:
+                item["render_status"]["hdr_details"].update(
+                    hdmi_link_mode="explicit",
+                    hdmi_requested_format="RGB 4:4:4",
+                    hdmi_requested_bpc=12,
+                )
+                item["readback"]["niri"]["hdmi_link_mode"] = "explicit"
+            code, text = evaluate(data, "--readback", "--sequence", DV)
+            self.assertEqual(code, 0)
+            self.assertIn("HDMI request=explicit RGB 4:4:4 12 bpc", text)
+            self.assertIn(phrase, text)
+            self.assertNotIn("match=2 mismatch=0", text)
+
+    def test_dv_depth_never_overrides_the_signalling_verdict(self):
+        data = dv_recording(12, 12, DV, DV)
+        for item in data["samples"]:
+            item["readback"]["check"]["status"] = "mismatch"
+        code, text = evaluate(data, "--readback", "--sequence", DV)
+        self.assertEqual(code, 1)
+        self.assertIn("DRM check", text)
+        self.assertIn("match=0 mismatch=0 unverified=2 samples", text)
+        self.assertIn("unverified x2: DRM signalling unconfirmed", text)
+
+    def test_dv_depth_requires_matching_gpu_and_active_crtc(self):
+        for field in ("node", "active", "mode"):
+            data = dv_recording(12, 12, DV, DV)
+            for item in data["samples"]:
+                readback = item["readback"]
+                if field == "node":
+                    readback["niri"]["scanout_node"] = "/dev/dri/card2"
+                elif field == "active":
+                    readback["crtc"]["active"] = False
+                else:
+                    readback["niri"]["mode"]["refresh_rate"] = 59940
+            code, text = evaluate(data, "--readback", "--sequence", DV)
+            self.assertEqual(code, 1)
+            self.assertIn("match=0 mismatch=0 unverified=2 samples", text)
+
+    def test_dv_depth_ignores_readback_from_another_signal(self):
+        data = dv_recording(12, 12, DV, DV)
+        for item in data["samples"]:
+            item["readback"]["niri"]["committed_signal"] = "hdr10"
+        code, text = evaluate(data, "--readback", "--sequence", DV)
+        self.assertEqual(code, 1)
+        self.assertIn("committed_signal", text)
+        self.assertIn("match=0 mismatch=0 unverified=2 samples", text)
+        self.assertIn("unverified x2: readback signal not LL-DV", text)
 
 
 class SequenceTests(unittest.TestCase):
