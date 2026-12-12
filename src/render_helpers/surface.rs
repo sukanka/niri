@@ -140,7 +140,9 @@ fn freeze_surface_texture<R: NiriRenderer>(
     let size = texture.size();
     let preferred = match content {
         ContentColor::Sdr { .. } => texture.format().unwrap_or(Fourcc::Abgr8888),
-        ContentColor::HdrPq { .. } | ContentColor::Linear { .. } => Fourcc::Abgr16161616f,
+        ContentColor::HdrPq { .. } | ContentColor::Hlg { .. } | ContentColor::Linear { .. } => {
+            Fourcc::Abgr16161616f
+        }
     };
     let mut frozen = with_format_fallback(preferred, |format| {
         create_intermediate(renderer, format, size)
@@ -278,7 +280,7 @@ mod tests {
             return;
         };
         let hdr_format = crate::render_helpers::renderer::supported_hdr_format(&mut renderer);
-        for kind in ["sRGB", "PQ", "scRGB"] {
+        for kind in ["sRGB", "PQ", "HLG", "scRGB"] {
             let mut f = Fixture::new();
             f.add_output(1, (100, 100));
             let id = f.add_client();
@@ -287,9 +289,13 @@ mod tests {
             window.commit();
             f.roundtrip(id);
             match kind {
-                "PQ" => f.client(id).create_and_attach_hdr_description(
+                "PQ" | "HLG" => f.client(id).create_and_attach_hdr_description(
                     &surface,
-                    TransferFunction::St2084Pq,
+                    if kind == "HLG" {
+                        TransferFunction::Hlg
+                    } else {
+                        TransferFunction::St2084Pq
+                    },
                     Primaries::Bt2020,
                     RenderIntent::Perceptual,
                 ),

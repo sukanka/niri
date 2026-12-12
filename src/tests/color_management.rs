@@ -43,7 +43,7 @@ fn global_is_advertised_and_bound() {
     let supported = &f.client(id).state.supported_tf;
     assert!(supported.contains(&TransferFunction::St2084Pq));
     assert!(supported.contains(&TransferFunction::ExtLinear));
-    assert!(!supported.contains(&TransferFunction::Hlg));
+    assert!(supported.contains(&TransferFunction::Hlg));
 }
 
 #[test]
@@ -759,6 +759,7 @@ fn auto_hdr_uses_transfer_function_instead_of_gamut() {
         (TransferFunction::Gamma22, Primaries::Bt2020, false),
         (TransferFunction::ExtLinear, Primaries::Srgb, true),
         (TransferFunction::St2084Pq, Primaries::Srgb, true),
+        (TransferFunction::Hlg, Primaries::Srgb, true),
     ] {
         let mut f = fixture_with_hdr_mode(HdrMode::Auto);
         let id = f.add_client();
@@ -804,6 +805,52 @@ fn fullscreen_window(f: &mut Fixture, id: ClientId) -> WlSurface {
     window.ack_last_and_commit();
     f.double_roundtrip(id);
     surface
+}
+
+#[test]
+fn hlg_engages_auto_hdr_with_pq_output() {
+    for signal in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
+        let mut f = fixture_with_hdr_mode(HdrMode::Auto);
+        f.niri().config.borrow_mut().outputs.0[0]
+            .hdr
+            .as_mut()
+            .unwrap()
+            .signal = signal;
+        let id = f.add_client();
+        let surface = fullscreen_window(&mut f, id);
+        let output = f.niri_output(1);
+        let ready = f.client(id).state.ready_identities.len();
+        // No mastering metadata or explicit luminances. The HLG reference display
+        // still gives the compositor a known peak for tone mapping.
+        f.client(id).create_and_attach_custom_primaries_description(
+            &surface,
+            TransferFunction::Hlg,
+            [
+                (708_000, 292_000),
+                (170_000, 797_000),
+                (131_000, 46_000),
+                (312_700, 329_000),
+            ],
+            RenderIntent::Perceptual,
+        );
+        f.double_roundtrip(id);
+        assert!(f.client(id).state.ready_identities.len() > ready);
+        assert_eq!(f.niri().output_hdr_image_description(&output), None);
+        surface.commit();
+        f.double_roundtrip(id);
+        let desc = f.niri().output_hdr_image_description(&output).unwrap();
+        assert_eq!(
+            desc.transfer,
+            smithay::wayland::color::management::TransferFunction::Hlg
+        );
+        assert_eq!(desc.luminances_or_default(), (50, 1000, 203));
+        f.client(id).probe_output_color_management();
+        f.double_roundtrip(id);
+        let state = &f.client(id).state;
+        assert_eq!(state.info_tf, Some(TransferFunction::St2084Pq));
+        assert_eq!(state.info_primaries, Some(Primaries::Bt2020));
+        assert_eq!(state.info_luminances, Some((0, 10_000, 203)));
+    }
 }
 
 #[test]

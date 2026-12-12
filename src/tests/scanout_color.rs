@@ -201,6 +201,31 @@ fn tone_mapping_denial_is_kept_for_candidate_on_hdr_and_sdr_outputs() {
 }
 
 #[test]
+fn hlg_always_requires_composition_even_with_enough_headroom() {
+    let mut f = fixture();
+    let client = f.add_client();
+    let (surface, server_surface) = mapped_window(&mut f, client);
+    f.client(client).create_and_attach_hdr_description(
+        &surface,
+        TransferFunction::Hlg,
+        Primaries::Bt2020,
+        RenderIntent::Perceptual,
+    );
+    surface.commit();
+    f.double_roundtrip(client);
+
+    let id = Id::from_wayland_resource(&server_surface);
+    let candidates = HashSet::from([id.clone()]);
+    let output = f.niri_output(1);
+    for (hdr, peak) in [(true, 2000.), (true, 500.), (false, 203.)] {
+        let transforms = f
+            .niri()
+            .scanout_color_transforms(&output, &candidates, hdr, 203., peak);
+        assert_eq!(transforms.get(&id), Some(&None));
+    }
+}
+
+#[test]
 fn scrgb_candidate_keeps_its_conversion_on_an_sdr_output() {
     let mut f = fixture();
     let client = f.add_client();

@@ -32,7 +32,7 @@ use crate::backend::tty::TtyRenderer;
 pub const DEFAULT_REFERENCE_LUMINANCE: f64 = 203.;
 
 /// Number of uniforms in a complete `niri_blend` parameter block.
-pub const BLEND_UNIFORM_COUNT: usize = 16;
+pub const BLEND_UNIFORM_COUNT: usize = 17;
 
 /// Relative headroom below which tone mapping is skipped and clipping suffices (KWin uses the
 /// same epsilon).
@@ -56,7 +56,7 @@ fn tonemap_needed(content_max: Option<f64>, output_max: f64) -> bool {
         && content_max.is_some_and(|max| max > output_max * TONEMAP_ETA)
 }
 
-/// The linear-light scale taking HDR PQ content from its own reference white to the output's,
+/// The linear-light scale taking PQ or HLG from its own reference white to the output's,
 /// where `scale` is the output reference luminance / 10,000 (the `niri_ref_lum_scale` uniform).
 ///
 /// 1.0 when the two match, which is when BT.2020-container PQ content can pass through
@@ -165,19 +165,20 @@ pub enum HdrPeak {
 impl HdrPeak {
     fn from_description(desc: &ImageDescription) -> Self {
         if desc.windows_bt2100 {
-            Self::DisplayReferred
-        } else if desc.transfer == CmTransferFunction::St2084Pq {
-            let peak = desc
-                .max_cll
-                .filter(|&max| max > 0)
-                .or_else(|| desc.mastering_luminance.map(|(_, max)| max))
-                .filter(|&max| max > 0);
-            peak.map_or_else(
-                || Self::Unspecified(desc.luminances_or_default().1.max(1)),
-                Self::Known,
-            )
+            return Self::DisplayReferred;
+        }
+        let peak = desc
+            .max_cll
+            .filter(|&max| max > 0)
+            .or_else(|| desc.mastering_luminance.map(|(_, max)| max))
+            .filter(|&max| max > 0);
+        let max_lum = desc.luminances_or_default().1.max(1);
+        if desc.transfer == CmTransferFunction::Hlg {
+            // HLG has a reference display even without content metadata. MaxCLL
+            // can narrow the range to map without changing the signal calibration.
+            Self::Known(peak.unwrap_or(max_lum).min(max_lum))
         } else {
-            Self::Known(desc.max_luminance().max(1))
+            peak.map_or(Self::Unspecified(max_lum), Self::Known)
         }
     }
 
@@ -202,7 +203,7 @@ pub enum ContentColor {
         /// The container primaries of the content.
         gamut: ContentGamut,
     },
-    /// Client content encoded as HDR PQ (or HLG, which niri passes through like PQ).
+    /// Client content encoded as HDR PQ.
     /// BT.2020-container content passes through numerically on HDR frames; other containers
     /// are decoded, converted and re-encoded. Converted back to SDR for capture.
     ///
@@ -219,6 +220,14 @@ pub enum ContentColor {
         peak: HdrPeak,
         /// Reference white luminance of the content in cd/m².
         ref_lum: u32,
+    },
+    /// BT.2100 HLG needs a scene-to-display transform on every output. The primary
+    /// volume defines signal white and peak independently of the content light level.
+    Hlg {
+        gamut: ContentGamut,
+        max_lum: u32,
+        ref_lum: u32,
+        peak: HdrPeak,
     },
     /// Extended-linear content: Windows scRGB or a parametric `ext_linear` image description
     /// (what Mesa's Vulkan WSI attaches for `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT`
@@ -262,11 +271,18 @@ impl ContentColor {
                 ref_lum: ref_lum.max(1),
             };
         }
-        // Classify on the transfer characteristic: PQ (and HLG, which niri passes through
-        // the same way) is blend-space-encoded content, everything else is SDR. Notably an
-        // SDR transfer in a BT.2020 container is *wide-gamut SDR*, not HDR.
+        // An SDR transfer in a BT.2020 container is still wide-gamut SDR.
         match desc.transfer {
-            CmTransferFunction::St2084Pq | CmTransferFunction::Hlg => ContentColor::HdrPq {
+            CmTransferFunction::Hlg => {
+                let (_, max_lum, ref_lum) = desc.luminances_or_default();
+                ContentColor::Hlg {
+                    gamut,
+                    max_lum: max_lum.max(1),
+                    ref_lum: ref_lum.max(1),
+                    peak: HdrPeak::from_description(&desc),
+                }
+            }
+            CmTransferFunction::St2084Pq => ContentColor::HdrPq {
                 gamut,
                 peak: HdrPeak::from_description(&desc),
                 ref_lum: desc.luminances_or_default().2.max(1),
@@ -335,6 +351,8 @@ pub fn scanout_color_transform(
 
     Some(if blend_hdr {
         match content {
+            // A per-channel plane curve cannot express the luminance-dependent HLG OOTF.
+            ContentColor::Hlg { .. } => return None,
             // Pure 2.2 decode, scale reference white to its luminance, convert the gamut,
             // encode as PQ.
             ContentColor::Sdr { gamut } => ScanoutColorTransform {
@@ -378,6 +396,7 @@ pub fn scanout_color_transform(
         }
     } else {
         match content {
+            ContentColor::Hlg { .. } => return None,
             // SDR content on an SDR output passes through, whatever its container gamut
             // (the shaders don't convert wide-gamut SDR on SDR outputs either).
             ContentColor::Sdr { .. } => ScanoutColorTransform::IDENTITY,
@@ -489,6 +508,7 @@ impl FrameBlendState {
             UniformName::new("niri_encode_pq", UniformType::_1f),
             UniformName::new("niri_ref_lum_scale", UniformType::_1f),
             UniformName::new("niri_hdr_ref_scale", UniformType::_1f),
+            UniformName::new("niri_hlg_scale", UniformType::_1f),
             UniformName::new("niri_linear", UniformType::_1f),
             UniformName::new("niri_linear_scale", UniformType::_1f),
             UniformName::new("niri_linear_to_ref", UniformType::_1f),
@@ -519,6 +539,9 @@ impl FrameBlendState {
         if !enabled || ref_lum <= 0. || max_out <= 0. {
             return (0.0, 0.0, 0.0, 0.0);
         }
+        // Keep the input gain, but anchor the curve within the display volume.
+        // Otherwise v can be negative and brighter highlights can get darker.
+        let ref_lum = ref_lum.min(max_out);
         let input_range = max_in / ref_lum;
         let output_range = max_out / ref_lum;
         let v = tonemap_curve_v(input_range, output_range);
@@ -547,8 +570,8 @@ impl FrameBlendState {
     /// The `niri_blend` uniform values for a draw in this frame; [`ContentColor::HdrPq`]
     /// exempts BT.2020-container PQ content from SDR-to-HDR conversion (other containers are
     /// re-encoded through the gamut matrix), [`ContentColor::Linear`] selects the absolute
-    /// extended-linear encode. HDR PQ content is converted back to SDR when drawn into SDR
-    /// capture buffers.
+    /// extended-linear encode. HLG always needs decoding. Both PQ and HLG are converted
+    /// to SDR when drawn into SDR capture buffers.
     pub fn uniforms_for_content(
         frame: &GlesFrame,
         content: ContentColor,
@@ -590,6 +613,7 @@ impl FrameBlendState {
             Uniform::new("niri_encode_pq", values.encode_pq),
             Uniform::new("niri_ref_lum_scale", values.ref_lum_scale),
             Uniform::new("niri_hdr_ref_scale", values.hdr_ref_scale),
+            Uniform::new("niri_hlg_scale", values.hlg_scale),
             Uniform::new("niri_linear", values.linear),
             Uniform::new("niri_linear_scale", values.linear_scale),
             Uniform::new("niri_linear_to_ref", values.linear_to_ref),
@@ -617,35 +641,28 @@ impl FrameBlendState {
         max_luminance: f32,
         content: ContentColor,
     ) -> ColorBlendParams {
-        let is_pq = matches!(content, ContentColor::HdrPq { .. });
-        // HDR PQ content is rescaled from its own reference white to the frame's, on HDR
-        // frames and on SDR capture frames alike, so a capture matches what is on screen.
-        let hdr_ref_scale = match content {
-            ContentColor::HdrPq { ref_lum, .. } => hdr_ref_scale(scale, ref_lum),
-            _ => 1.0,
-        };
-        let sdr_to_hdr = hdr_pq && !is_pq;
-        let hdr_to_sdr = !hdr_pq && is_pq;
-
-        // Tone mapping applies to PQ content whose peak — after the reference-white rescale
-        // above, which is what the shaders tone map — exceeds the frame's output peak. The
-        // reference white of the frame anchors the curve, so on SDR frames (peak = reference
-        // white) the headroom compresses into the SDR range.
-        let scaled_max = match content {
-            ContentColor::HdrPq { peak, .. } => {
-                peak.scaled_for_output(hdr_pq, f64::from(hdr_ref_scale))
+        // Map the peak in the same units as the shader, after scaling the content
+        // reference white. SDR captures use the frame reference white as their peak.
+        let (peak, hdr_ref_scale) = match content {
+            ContentColor::HdrPq { peak, ref_lum, .. } | ContentColor::Hlg { peak, ref_lum, .. } => {
+                (Some(peak), hdr_ref_scale(scale, ref_lum))
             }
-            _ => None,
+            _ => (None, 1.0),
         };
+        let sdr_to_hdr = hdr_pq && peak.is_none();
+        let hdr_to_sdr = !hdr_pq && peak.is_some();
+        let scaled_max = peak.and_then(|p| p.scaled_for_output(hdr_pq, f64::from(hdr_ref_scale)));
         let tonemap = tonemap_needed(scaled_max, f64::from(max_luminance));
 
-        // The gamut conversion into the frame's blend space, when the draw transforms the
-        // content at all (SDR content on SDR frames passes through untouched).
+        // The HLG OOTF and ICtCp both operate in BT.2020. On SDR frames the
+        // shader converts to BT.709 only after tone mapping.
         let gamut = match content {
             ContentColor::Sdr { .. } if !hdr_pq => None,
-            ContentColor::Sdr { gamut } => Some(gamut.matrix_to(true)),
+            ContentColor::Sdr { gamut } | ContentColor::Hlg { gamut, .. } => {
+                Some(gamut.matrix_to(true))
+            }
             ContentColor::HdrPq { gamut, .. } => {
-                let matrix = gamut.matrix_to(hdr_pq);
+                let matrix = gamut.matrix_to(true);
                 // On HDR frames, BT.2020-container PQ passes through without any transform
                 // (unless it needs tone mapping, which forces the decode/re-encode path).
                 if hdr_pq && matrix.is_none() && !tonemap {
@@ -656,7 +673,11 @@ impl FrameBlendState {
             }
             ContentColor::Linear { gamut, .. } => Some(gamut.matrix_to(hdr_pq)),
         };
-        let pq_gamut = hdr_pq && is_pq && gamut.is_some();
+        let pq_gamut = hdr_pq && matches!(content, ContentColor::HdrPq { .. }) && gamut.is_some();
+        let hlg_scale = match content {
+            ContentColor::Hlg { max_lum, .. } => max_lum as f32 / 10000.,
+            _ => 0.,
+        };
 
         let (linear, linear_scale, linear_to_ref) = match content {
             ContentColor::Linear {
@@ -690,10 +711,10 @@ impl FrameBlendState {
         ColorBlendParams {
             linear_target: 0.,
             encode_pq: 0.,
-            hlg_scale: 0.,
             hdr_pq: if sdr_to_hdr { 1.0 } else { 0.0 },
             ref_lum_scale: scale,
             hdr_ref_scale,
+            hlg_scale,
             linear,
             linear_scale,
             linear_to_ref,
@@ -786,6 +807,10 @@ fn vulkan_params_custom_uniforms(
         CustomUniform {
             name: "niri_hdr_ref_scale",
             value: CustomUniformValue::Float(p.hdr_ref_scale),
+        },
+        CustomUniform {
+            name: "niri_hlg_scale",
+            value: CustomUniformValue::Float(p.hlg_scale),
         },
         CustomUniform {
             name: "niri_linear",
@@ -1174,6 +1199,10 @@ impl<R: NiriRenderer> RenderElement<R> for BlendSurfaceRenderElement<R> {
     }
 
     fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        // Also cover surfaces outside the window scanout map (e.g. SDR overlays).
+        if matches!(self.content, ContentColor::Hlg { .. }) {
+            return None;
+        }
         // DRM can turn a fullscreen single pixel into a clear color. That would
         // bypass the texture shader and treat its contents as ordinary SDR.
         if self.content != ContentColor::default()
@@ -1601,6 +1630,39 @@ mod tests {
             let sum: f64 = BT2020_TO_BT709[row * 3..row * 3 + 3].iter().sum();
             assert!((sum - 1.0).abs() < 1e-4, "row {row} sums to {sum}");
         }
+    }
+
+    #[test]
+    fn hlg_calibration_is_independent_of_content_light_level() {
+        let desc = ImageDescription {
+            transfer: CmTransferFunction::Hlg,
+            ..ImageDescription::SRGB
+        };
+        for (max_cll, peak) in [(None, 1000), (Some(0), 1000), (Some(400), 400)] {
+            let color = ContentColor::from_description(Some(ImageDescription { max_cll, ..desc }));
+            assert_eq!(
+                color,
+                ContentColor::Hlg {
+                    gamut: ContentGamut::Srgb,
+                    max_lum: 1000,
+                    ref_lum: 203,
+                    peak: HdrPeak::Known(peak),
+                }
+            );
+            let p = FrameBlendState::values_for_content(true, 406. / 10000., 1000., color);
+            assert_eq!(p.hlg_scale, 0.1);
+            assert!((p.hdr_ref_scale - 2.).abs() < 1e-5);
+            assert_eq!(p.tonemap, f32::from(peak == 1000));
+            assert_eq!(p.pq_gamut, 0.);
+        }
+        let color = ContentColor::from_description(Some(ImageDescription {
+            luminances: Some((0, 2000, 406)),
+            ..desc
+        }));
+        let p = FrameBlendState::values_for_content(true, 203. / 10000., 1000., color);
+        assert_eq!(p.hlg_scale, 0.2);
+        assert!((p.hdr_ref_scale - 0.5).abs() < 1e-5);
+        assert_eq!(p.tonemap, 0.);
     }
 
     #[test]

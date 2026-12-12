@@ -73,7 +73,10 @@ impl Shaders {
 
         let texture_hdr_to_sdr = renderer
             .compile_custom_texture_shader(
-                include_str!("texture_hdr_to_sdr.frag"),
+                concat!(
+                    include_str!("texture_hdr_to_sdr.frag"),
+                    include_str!("hdr.frag"),
+                ),
                 &FrameBlendState::uniform_names(),
             )
             .map_err(|err| {

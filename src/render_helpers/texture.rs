@@ -302,7 +302,7 @@ pub(super) fn with_texture_color<'f, 'b: 'f, R: HasOffscreen + 'f, T>(
                             && params.pq_gamut == 0.
                             && !hdr_ref_scale_needed(color.ref_lum_scale, ref_lum)
                     }
-                    ContentColor::Linear { .. } => false,
+                    ContentColor::Hlg { .. } | ContentColor::Linear { .. } => false,
                 };
                 if passthrough {
                     None

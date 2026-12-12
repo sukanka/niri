@@ -2627,8 +2627,8 @@ impl State {
 }
 
 impl Niri {
-    /// For fullscreen HDR passthrough: if `output` is showing a fullscreen window whose surface
-    /// carries a visible HDR (PQ or extended linear) buffer, returns its description. The TTY
+    /// If `output` is showing a fullscreen window whose surface carries a visible HDR
+    /// (PQ, HLG or extended linear) buffer, returns its description. The TTY
     /// backend uses this to decide whether to signal HDR on the connector in auto mode, and which
     /// metadata to attach.
     ///
@@ -3174,6 +3174,7 @@ impl Niri {
                 CmTransferFunction::Gamma22,
                 CmTransferFunction::ExtLinear,
                 CmTransferFunction::St2084Pq,
+                CmTransferFunction::Hlg,
             ],
             [CmPrimaries::Srgb, CmPrimaries::Bt2020],
             // Mastering-metadata features so HDR clients can convey it without erroring.
@@ -8249,7 +8250,9 @@ fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription>
                     || d.windows_bt2100
                     || matches!(
                         d.transfer,
-                        CmTransferFunction::St2084Pq | CmTransferFunction::ExtLinear
+                        CmTransferFunction::St2084Pq
+                            | CmTransferFunction::Hlg
+                            | CmTransferFunction::ExtLinear
                     )
             }) {
                 if mapped(states) {

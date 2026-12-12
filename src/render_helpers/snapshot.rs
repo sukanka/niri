@@ -173,10 +173,11 @@ where
                     })
                     .collect();
                 let hdr = elements.iter().any(|element| {
-                    matches!(
-                        element.0.buffer().content_color(),
-                        Some(ContentColor::Linear { .. } | ContentColor::HdrPq { .. })
-                    )
+                    element
+                        .0
+                        .buffer()
+                        .content_color()
+                        .is_some_and(|color| !matches!(color, ContentColor::Sdr { .. }))
                 });
                 (elements, hdr)
             },
