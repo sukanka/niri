@@ -18,6 +18,8 @@ use super::{
 pub(super) struct ConnectorHdrCaps {
     // Manufacturer, product and serial from a checksummed base block. Never log the serial.
     sink_id: Option<[u8; 8]>,
+    /// An HF-EEODB reader may return only the base-advertised prefix after wake.
+    legacy_prefix: Option<Box<[u8]>>,
     pub(super) edid: EdidHdrInfo,
     pub(super) dolby_vision: Option<DolbyVisionCapabilities>,
     pub(super) supports_bt2020: bool,
@@ -28,6 +30,16 @@ pub(super) struct ConnectorHdrCaps {
 
 impl ConnectorHdrCaps {
     fn from_edid(data: &[u8], previous: Option<&Self>) -> Option<Self> {
+        if let Some(old) = previous.filter(|old| old.legacy_prefix.as_deref() == Some(data)) {
+            // Recheck the driver properties, but keep the targets from the complete EDID.
+            return Some(Self {
+                sink_id: old.sink_id,
+                legacy_prefix: old.legacy_prefix.clone(),
+                edid: old.edid,
+                dolby_vision: old.dolby_vision,
+                ..Self::default()
+            });
+        }
         let sink_id = data.get(..128).and_then(|base| {
             (base.starts_with(&[0, 255, 255, 255, 255, 255, 255, 0])
                 && base.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == 0)
@@ -41,6 +53,10 @@ impl ConnectorHdrCaps {
             .then(|| libdisplay_info::info::Info::parse_edid(data).ok())
             .flatten();
         if let Some(info) = info {
+            if data.len() > 256 && data[126] == 1 {
+                // The validator requires a complete, well-positioned override in this case.
+                caps.legacy_prefix = Some(data[..256].into());
+            }
             caps.edid = EdidHdrInfo::from_edid(&info);
             caps.dolby_vision = DolbyVisionCapabilities::from_edid(data);
         } else if previous.is_some_and(|old| sink_id.is_none() || old.sink_id == sink_id) {
@@ -241,7 +257,28 @@ mod tests {
         data[256..259].copy_from_slice(&[2, 3, 4]);
         checksum(&mut data[256..]);
         let full = ConnectorHdrCaps::from_edid(&data, Some(&caps)).unwrap();
-        assert!(full == caps);
+        assert_eq!(full.edid, caps.edid);
+        assert_eq!(full.dolby_vision, caps.dolby_vision);
+        // Move the DV block into the extension a legacy reader omits.
+        data.copy_within(140..152, 260);
+        data[258] = 16;
+        data[130] = 12;
+        data[140..152].fill(0);
+        checksum(&mut data[128..256]);
+        checksum(&mut data[256..]);
+        let full = ConnectorHdrCaps::from_edid(&data, None).unwrap();
+        assert!(full.dolby_vision.is_some());
+        assert!(ConnectorHdrCaps::from_edid(&data[..256], None)
+            .unwrap()
+            .dolby_vision
+            .is_none());
+        let legacy = ConnectorHdrCaps::from_edid(&data[..256], Some(&full)).unwrap();
+        assert!(legacy == full);
+        data[139] = 96;
+        checksum(&mut data[128..256]);
+        let changed = ConnectorHdrCaps::from_edid(&data[..256], Some(&full)).unwrap();
+        assert!(changed.dolby_vision.is_none());
+        assert_ne!(changed.edid.max_luminance, full.edid.max_luminance);
     }
 
     #[test]
