@@ -430,7 +430,7 @@ struct Surface {
     color_retries: ColorRetries,
     /// A wake or VRR change on an otherwise idle output still needs a real flip.
     submission_retry: SubmissionRetry,
-    /// A failed VRR test is specific to the requested policy and staged connector state.
+    /// VRR tests and submissions can fail independently for each requested link state.
     vrr_failure: Option<VrrFailure>,
     /// NVIDIA's HDMI VSIF property permits a bounded neutral/clear recovery.
     vsif_recovery_supported: bool,
@@ -489,9 +489,13 @@ struct VrrFailure {
     enabled: bool,
     color: ConnectorColorState,
     remaining: u8,
+    /// Until this test succeeds Smithay still has a rejected VRR value staged.
+    restore: Option<bool>,
 }
 
 impl VrrFailure {
+    const TEST_LIMIT: u8 = 4;
+
     fn next(
         previous: Option<Self>,
         enabled: bool,
@@ -501,7 +505,7 @@ impl VrrFailure {
         let remaining = if temporary {
             previous
                 .filter(|f| f.enabled == enabled && f.color == color)
-                .map_or(3, |f| f.remaining.saturating_sub(1))
+                .map_or(Self::TEST_LIMIT - 1, |f| f.remaining.saturating_sub(1))
         } else {
             0
         };
@@ -509,12 +513,81 @@ impl VrrFailure {
             enabled,
             color,
             remaining,
+            restore: previous.and_then(|f| f.restore_for(color)),
         }
+    }
+
+    fn rejected_submission(
+        submitted: bool,
+        staged: bool,
+        color: ConnectorColorState,
+        err: &GbmFrameError,
+    ) -> Option<Self> {
+        let source = match err {
+            FrameError::DrmError(DrmError::Access(err)) => Some(&err.source),
+            // The last atomic test on the modeset path drops permanent errnos.
+            FrameError::DrmError(DrmError::TestFailed(_)) => None,
+            _ => return None,
+        };
+        Self::rollback(submitted, staged, color, source)
+    }
+
+    fn rollback(
+        submitted: bool,
+        staged: bool,
+        color: ConnectorColorState,
+        source: Option<&io::Error>,
+    ) -> Option<Self> {
+        if source.is_some_and(|err| temporary_drm_access_error(err.kind())) {
+            return None;
+        }
+        Some(Self {
+            enabled: staged,
+            color,
+            remaining: Self::TEST_LIMIT,
+            restore: Some(submitted),
+        })
+    }
+
+    fn restore_for(self, color: ConnectorColorState) -> Option<bool> {
+        self.restore.filter(|_| self.color == color)
     }
 
     fn can_retry(self, enabled: bool, color: ConnectorColorState) -> bool {
         self.enabled != enabled || self.color != color || self.remaining > 0
     }
+}
+
+/// A failed real submission needs a test of the last submitted setting. Keep the
+/// rejected request cached after restoring it, unless the policy itself changed.
+fn stage_vrr(
+    failure: &mut Option<VrrFailure>,
+    requested: bool,
+    staged: bool,
+    color: ConnectorColorState,
+    test: impl FnOnce(bool) -> Result<(), GbmFrameError>,
+) -> Result<Option<bool>, GbmFrameError> {
+    let target = failure
+        .and_then(|f| f.restore_for(color))
+        .unwrap_or(requested);
+    if target == staged {
+        *failure = None;
+        return Ok(None);
+    }
+    if failure.is_some_and(|f| !f.can_retry(requested, color)) {
+        return Ok(None);
+    }
+    if let Err(err) = test(target) {
+        *failure = Some(VrrFailure::next(
+            *failure,
+            requested,
+            color,
+            temporary_color_state_error(&err),
+        ));
+        return Err(err);
+    }
+    *failure = (target != requested).then(|| VrrFailure::next(None, requested, color, false));
+    Ok(Some(target))
 }
 
 impl Surface {
@@ -528,38 +601,30 @@ impl Surface {
     /// must leave the previous history active. A successful change needs a frame even
     /// on an idle desktop, since use_vrr() may only have staged a DRM property.
     fn update_vrr(&mut self, enabled: bool) -> bool {
-        let previous = self.compositor.vrr_enabled();
-        if enabled == previous {
-            self.vrr_failure = None;
-            return false;
-        }
-        let color = self.compositor.pending_color_state();
-        if self
-            .vrr_failure
-            .is_some_and(|f| !f.can_retry(enabled, color))
-        {
-            return false;
-        }
-        if let Err(err) = self.compositor.use_vrr(enabled) {
-            self.vrr_failure = Some(VrrFailure::next(
-                self.vrr_failure,
-                enabled,
-                color,
-                temporary_color_state_error(&err),
-            ));
-            warn!(
-                connector = self.name.connector,
-                enabled, "error updating VRR: {err:?}"
-            );
-            return false;
-        }
-        self.vrr_failure = None;
-        let changed = previous != self.compositor.vrr_enabled();
-        if changed {
+        let target = match stage_vrr(
+            &mut self.vrr_failure,
+            enabled,
+            self.compositor.vrr_enabled(),
+            self.compositor.pending_color_state(),
+            |target| self.compositor.use_vrr(target),
+        ) {
+            Ok(Some(target)) => target,
+            Ok(None) => return false,
+            Err(err) => {
+                warn!(
+                    connector = self.name.connector,
+                    enabled,
+                    restore = ?self.vrr_failure.and_then(|f| f.restore),
+                    "error testing VRR: {err:?}"
+                );
+                return false;
+            }
+        };
+        if target == enabled {
             self.submission_retry.arm();
-            self.hdr_vsif_recovery.config_changed();
         }
-        changed
+        self.hdr_vsif_recovery.config_changed();
+        true
     }
 }
 
@@ -2533,7 +2598,12 @@ impl Tty {
                         surface.last_blend = None;
                         restore_accepted_color_state(surface);
                     } else {
-                        recover_after_frame_error(surface, attempted, &err);
+                        recover_after_submission_error(
+                            surface,
+                            attempted,
+                            output_state.frame_clock.vrr(),
+                            &err,
+                        );
                     }
                 }
                 let err: SwapBuffersError = err.into();
@@ -2928,6 +2998,18 @@ impl Tty {
             // A failed state change must not leave PQ pixels paired with SDR signalling,
             // or vice versa. Render for the state Smithay actually has staged.
             let staged = surface.compositor.pending_color_state();
+            // A failed rollback test leaves the rejected property staged. A new
+            // signal can still make the request viable, just like a new mode.
+            if surface
+                .vrr_failure
+                .and_then(|f| f.restore_for(staged))
+                .is_some()
+            {
+                if surface.retry_vrr() {
+                    queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+                }
+                return rv;
+            }
             (
                 is_hdr_color_state(staged),
                 is_ll_dv_state(staged),
@@ -3307,7 +3389,12 @@ impl Tty {
                             return RenderResult::Submitted;
                         }
                         Err(err) => {
-                            recover_after_frame_error(surface, attempted, &err);
+                            recover_after_submission_error(
+                                surface,
+                                attempted,
+                                niri.output_state[output].frame_clock.vrr(),
+                                &err,
+                            );
                             warn!("error queueing frame: {err:?}");
                         }
                     }
@@ -3685,9 +3772,10 @@ impl Tty {
         else {
             return;
         };
-        // Cancelling a request, even without a DRM change, ends its retry budget.
+        // Cancelling a request ends its retry budget. A rejected setting must
+        // still be removed from Smithay before another frame can use this link.
         if demand_changed {
-            surface.vrr_failure = None;
+            surface.vrr_failure = surface.vrr_failure.filter(|f| f.restore.is_some());
         } else if surface.compositor.vrr_enabled() == enable_vrr
             || surface.vrr_failure.is_some_and(|f| f.enabled == enable_vrr)
         {
@@ -3731,7 +3819,9 @@ impl Tty {
         }
         debug!(
             connector = surface.name.connector,
-            locked, enabled, "updated VRR policy"
+            locked,
+            enabled = surface.compositor.vrr_enabled(),
+            "staged VRR policy"
         );
     }
 
@@ -3909,7 +3999,6 @@ impl Tty {
                     surface.hdr_vsif_recovery.config_changed();
                 }
 
-                let vrr_enabled = surface.compositor.vrr_enabled();
                 let output = niri
                     .global_space
                     .outputs()
@@ -3928,11 +4017,8 @@ impl Tty {
                 };
 
                 let vrr = effective_vrr(&config, output_state.on_demand_vrr_enabled, locked);
-                if !change_mode && !color_changed && vrr_enabled == vrr {
-                    surface.vrr_failure = None;
-                    continue;
-                }
-
+                // A rescan can see the requested value still staged after a rejected
+                // flip. Let update_vrr distinguish that from an unchanged policy.
                 let vrr_changed = surface.update_vrr(vrr);
 
                 if change_mode {
@@ -5669,6 +5755,57 @@ fn color_frame_failure(
     }
 }
 
+/// A non-modesetting VRR test updates both Smithay states, so commit_pending()
+/// alone cannot distinguish a rejected VRR change from an ordinary flip.
+fn vrr_only_change(
+    submitted: bool,
+    staged: bool,
+    current: (DrmMode, ConnectorColorState),
+    pending: (DrmMode, ConnectorColorState),
+    frame_in_flight: bool,
+    recovering: bool,
+) -> bool {
+    staged != submitted && current == pending && !frame_in_flight && !recovering
+}
+
+/// Only queue_frame and the dequeue inside frame_submitted attempt a real flip.
+fn recover_after_submission_error(
+    surface: &mut Surface,
+    attempted: ConnectorColorState,
+    submitted_vrr: bool,
+    err: &GbmFrameError,
+) {
+    let compositor = &surface.compositor;
+    let staged = compositor.vrr_enabled();
+    if vrr_only_change(
+        submitted_vrr,
+        staged,
+        (compositor.current_mode(), compositor.current_color_state()),
+        (compositor.pending_mode(), attempted),
+        compositor.queued_frame().is_some() || compositor.pending_frame().is_some(),
+        surface.hdr_vsif_recovery.in_progress(),
+    ) {
+        // This includes unchanged LLDV. Do not advance its link fallback on a
+        // VRR-only failure, even if the driver requires a modeset for VRR.
+        if let Some(failure) =
+            VrrFailure::rejected_submission(submitted_vrr, staged, attempted, err)
+        {
+            warn!(
+                connector = surface.name.connector,
+                staged,
+                submitted_vrr,
+                "VRR submission failed, restoring the last submitted setting: {err:?}"
+            );
+            // The next redraw tests the rollback before rendering, even when idle.
+            surface.vrr_failure = Some(failure);
+        } else if surface.submission_retry.retry(err) {
+            surface.color_update_deferred = true;
+        }
+        return;
+    }
+    recover_after_frame_error(surface, attempted, err);
+}
+
 fn recover_after_frame_error(
     surface: &mut Surface,
     attempted: ConnectorColorState,
@@ -7335,6 +7472,156 @@ mod tests {
                 Reason::ColorTransformUnsupported,
             ]
         );
+    }
+
+    fn rejected_flip() -> super::GbmFrameError {
+        use std::num::NonZeroU32;
+
+        let crtc = super::crtc::Handle::from(NonZeroU32::new(1).unwrap());
+        super::GbmFrameError::DrmError(super::DrmError::TestFailed(crtc))
+    }
+
+    #[test]
+    fn vrr_rollback_requires_an_isolated_unsubmitted_change() {
+        use super::vrr_only_change;
+
+        let mode = calculate_mode_cvt(1920, 1080, 60.);
+        let faster = calculate_mode_cvt(1920, 1080, 120.);
+        let sdr = Default::default();
+        let hdr = hdr_connector_color_state(
+            Some(display_hdr_metadata(&EdidHdrInfo::default())),
+            super::HdrSignal::LowLatencyDolbyVision,
+            None,
+            Some(10),
+        );
+        for submitted in [false, true] {
+            for color in [sdr, hdr] {
+                let current = (mode, color);
+                let changed = |pending, in_flight, recovering| {
+                    vrr_only_change(
+                        submitted, !submitted, current, pending, in_flight, recovering,
+                    )
+                };
+                assert!(changed(current, false, false));
+                assert!(!changed(current, true, false));
+                assert!(!changed(current, false, true));
+                assert!(!changed((faster, color), false, false));
+                assert!(!vrr_only_change(
+                    submitted, submitted, current, current, false, false
+                ));
+            }
+            for new_mode in [mode, faster] {
+                assert!(!vrr_only_change(
+                    submitted,
+                    !submitted,
+                    (mode, sdr),
+                    (new_mode, hdr),
+                    false,
+                    false
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn vrr_test_success_then_rejected_flip_restores_once() {
+        use super::{stage_vrr, FrameClock, VrrFailure};
+
+        let color = Default::default();
+        let enospc = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        for requested in [false, true] {
+            let clock = FrameClock::new(None, !requested);
+            let mut failure = None;
+            let staged =
+                stage_vrr(&mut failure, requested, clock.vrr(), color, |_| Ok(())).unwrap();
+            assert_eq!(staged, Some(requested));
+            failure = VrrFailure::rollback(clock.vrr(), requested, color, Some(&enospc));
+            assert!(failure.unwrap().can_retry(requested, color));
+            // A busy rollback leaves the rejected request staged for the next test.
+            let busy = stage_vrr(&mut failure, requested, requested, color, |_| {
+                Err(super::GbmFrameError::DrmError(
+                    super::DrmError::DeviceInactive,
+                ))
+            });
+            assert!(busy.is_err());
+            assert_eq!(failure.unwrap().restore_for(color), Some(clock.vrr()));
+            let restored = stage_vrr(&mut failure, requested, requested, color, |target| {
+                assert_eq!(target, clock.vrr());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(restored, Some(!requested));
+            assert_eq!(failure.unwrap().restore_for(color), None);
+            assert!(!failure.unwrap().can_retry(requested, color));
+            // A rescan must not turn the fallback frame into a new toggle.
+            for policy in [requested, !requested] {
+                let result =
+                    stage_vrr(&mut failure, policy, clock.vrr(), color, |_| unreachable!());
+                assert_eq!(result.unwrap(), None);
+            }
+            assert!(failure.is_none());
+        }
+    }
+
+    #[test]
+    fn vrr_rollback_test_failure_blocks_bad_frames_and_bounds_retries() {
+        use super::{stage_vrr, GbmFrameError, VrrFailure};
+
+        let color = Default::default();
+        let other = super::ConnectorColorState {
+            max_bpc: Some(10),
+            ..color
+        };
+        for temporary in [false, true] {
+            let mut failure = VrrFailure::rejected_submission(false, true, color, &rejected_flip());
+            for _ in 0..if temporary { 4 } else { 1 } {
+                assert!(failure.unwrap().can_retry(true, color));
+                let result = stage_vrr(&mut failure, true, true, color, |target| {
+                    assert!(!target);
+                    Err(if temporary {
+                        GbmFrameError::NoFreeSlotsError
+                    } else {
+                        rejected_flip()
+                    })
+                });
+                assert!(result.is_err());
+                assert_eq!(failure.unwrap().restore_for(color), Some(false));
+            }
+            assert!(!failure.unwrap().can_retry(true, color));
+            assert_eq!(
+                stage_vrr(&mut failure, true, true, color, |_| unreachable!()).unwrap(),
+                None
+            );
+            assert_eq!(failure.unwrap().restore_for(color), Some(false));
+            assert_eq!(failure.unwrap().restore_for(other), None);
+            assert!(failure.unwrap().can_retry(true, other));
+            // Cancelling a failed request still needs to remove it from Smithay.
+            assert_eq!(
+                stage_vrr(&mut failure, false, true, color, |_| Ok(())).unwrap(),
+                Some(false)
+            );
+            assert!(failure.is_none());
+        }
+    }
+
+    #[test]
+    fn vrr_does_not_reject_busy_or_unsubmitted_frames() {
+        use super::{DrmError, GbmFrameError, VrrFailure};
+
+        let busy = std::io::Error::from_raw_os_error(libc::EBUSY);
+        assert!(VrrFailure::rollback(false, true, Default::default(), Some(&busy)).is_none());
+        for err in [
+            GbmFrameError::EmptyFrame,
+            GbmFrameError::NoFreeSlotsError,
+            GbmFrameError::Allocator(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            GbmFrameError::DrmError(DrmError::DeviceInactive),
+            GbmFrameError::DrmError(DrmError::DrmMasterFailed),
+            GbmFrameError::DrmError(DrmError::NoPlane),
+        ] {
+            assert!(
+                VrrFailure::rejected_submission(false, true, Default::default(), &err).is_none()
+            );
+        }
     }
 
     #[test]
