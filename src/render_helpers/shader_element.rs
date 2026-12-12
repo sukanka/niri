@@ -15,7 +15,8 @@ use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size};
 
 use super::blend::FrameBlendState;
-use super::renderer::AsGlesFrame;
+use super::offscreen::AnimationTexture;
+use super::renderer::{AsGlesFrame, FrameColor};
 use super::resources::Resources;
 use super::shaders::{ProgramType, Shaders};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
@@ -33,7 +34,9 @@ pub struct ShaderRenderElement {
     scale: f32,
     alpha: f32,
     additional_uniforms: Rc<[Uniform<'static>]>,
-    textures: HashMap<String, TtyOffscreen>,
+    textures: Vec<(String, TtyOffscreen)>,
+    /// The color shared by all inputs before the shader's blend epilogue.
+    color: FrameColor,
     kind: Kind,
 }
 
@@ -237,9 +240,19 @@ impl ShaderRenderElement {
         scale: f32,
         alpha: f32,
         additional_uniforms: Rc<[Uniform<'static>]>,
-        textures: HashMap<String, TtyOffscreen>,
+        textures: HashMap<String, impl Into<AnimationTexture>>,
         kind: Kind,
     ) -> Self {
+        let mut color = None;
+        let textures = textures
+            .into_iter()
+            .map(|(name, texture)| {
+                let texture = texture.into();
+                let common = color.get_or_insert(texture.color);
+                debug_assert_eq!(*common, texture.color);
+                (name, texture.texture)
+            })
+            .collect();
         Self {
             program,
             id: Id::new(),
@@ -250,6 +263,7 @@ impl ShaderRenderElement {
             alpha,
             additional_uniforms,
             textures,
+            color: color.unwrap_or_default(),
             kind,
         }
     }
@@ -264,7 +278,8 @@ impl ShaderRenderElement {
             scale: 1.,
             alpha: 1.,
             additional_uniforms: Rc::new([]),
-            textures: HashMap::new(),
+            textures: Vec::new(),
+            color: FrameColor::default(),
             kind,
         }
     }
@@ -287,7 +302,8 @@ impl ShaderRenderElement {
         self.scale = scale;
         self.alpha = alpha;
         self.additional_uniforms = uniforms;
-        self.textures = textures;
+        self.textures = textures.into_iter().collect();
+        self.color = FrameColor::default();
 
         self.commit_counter.increment();
     }
@@ -358,7 +374,14 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
             return Ok(());
         };
 
-        let blend_uniforms = FrameBlendState::uniforms(frame);
+        let blend_uniforms = if self.color.hdr {
+            match self.color.for_draw(FrameColor::gles(frame)) {
+                Some(color) => FrameBlendState::uniforms_for_content(frame, color),
+                None => FrameBlendState::uniforms_for_blend_space(frame),
+            }
+        } else {
+            FrameBlendState::uniforms(frame)
+        };
 
         let Some(resources) = Resources::get(frame) else {
             return Ok(());
@@ -446,7 +469,7 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
                 .chain(&blend_uniforms)
                 .map(|uniform| uniform.name.to_string())
                 .collect(),
-            textures: self.textures.keys().cloned().collect(),
+            textures: self.textures.iter().map(|(name, _)| name.clone()).collect(),
         });
 
         // render
@@ -459,7 +482,7 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
             };
 
             unsafe {
-                for (i, texture) in self.textures.values().enumerate() {
+                for (i, (_, texture)) in self.textures.iter().enumerate() {
                     let TtyOffscreen::Gles(texture) = texture else {
                         return Ok(());
                     };
@@ -481,7 +504,7 @@ impl RenderElement<GlesRenderer> for ShaderRenderElement {
 
                 gl.UseProgram(program.program);
 
-                for (i, name) in self.textures.keys().enumerate() {
+                for (i, (name, _)) in self.textures.iter().enumerate() {
                     gl.Uniform1i(program.texture_uniforms[name], i as i32);
                 }
 
@@ -652,10 +675,15 @@ impl ShaderRenderElement {
             name: "niri_scale",
             value: CustomUniformValue::Float(self.scale),
         });
-        uniforms.extend(super::blend::vulkan_blend_custom_uniforms(
-            frame,
-            super::blend::ContentColor::default(),
-        ));
+        let content = if self.color.hdr {
+            self.color.for_draw(FrameColor::vulkan(frame))
+        } else {
+            Some(super::blend::ContentColor::default())
+        };
+        uniforms.extend(match content {
+            Some(color) => super::blend::vulkan_blend_custom_uniforms(frame, color),
+            None => super::blend::vulkan_blend_space_custom_uniforms(frame),
+        });
 
         #[cfg(test)]
         draw_audit::record(draw_audit::DrawRecord {

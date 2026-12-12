@@ -36,14 +36,13 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use super::client::{ClientId, LayerConfigureProps};
 use super::{gpu, Fixture};
 use crate::backend::tty::wayland_scanout_candidates;
-use crate::backend::tty_renderer::TtyOffscreen;
 use crate::layout::tile::TileRenderElement;
 use crate::render_helpers::background_effect::{BackgroundEffectElement, RenderParams};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::clipped_surface::ClippedSurfaceRenderElement;
 use crate::render_helpers::framebuffer_effect::{FramebufferEffect, FramebufferEffectElement};
-use crate::render_helpers::offscreen::OffscreenBuffer;
+use crate::render_helpers::offscreen::{AnimationTexture, OffscreenBuffer};
 use crate::render_helpers::renderer::NiriCaptureRenderer;
 use crate::render_helpers::resize::ResizeRenderElement;
 use crate::render_helpers::shaders::ProgramType;
@@ -219,6 +218,72 @@ fn resize_draws_vulkan() {
     }
 
     shaders::set_custom_resize_program(&mut renderer, None);
+}
+
+#[test]
+fn resize_matches_direct_color_on_gles_and_vulkan() {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::element::RenderElement;
+    use smithay::utils::Transform;
+
+    use crate::render_helpers::render_to_vec;
+
+    fn check<R: NiriCaptureRenderer>(renderer: &mut R, hdr: bool)
+    where
+        ResizeRenderElement: RenderElement<R>,
+    {
+        let scale = Scale::from(1.);
+        let prev = offscreen(renderer);
+        let next = offscreen(renderer);
+        let expected_format = if hdr {
+            crate::render_helpers::renderer::supported_hdr_format(renderer)
+        } else {
+            Fourcc::Abgr8888
+        };
+        assert_eq!(prev.texture.format(), Some(expected_format));
+        assert_eq!(next.texture.format(), Some(expected_format));
+        let resize = resize_element(&prev, &next);
+        let direct = SolidColorBuffer::new((100., 100.), [0.5, 0.2, 0.8, 1.]);
+        let direct = SolidColorRenderElement::from_buffer(&direct, (0., 0.), 1., Kind::Unspecified);
+        let expected = render_to_vec(
+            renderer,
+            (100, 100).into(),
+            scale,
+            Transform::Normal,
+            Fourcc::Abgr8888,
+            std::iter::once(direct),
+        )
+        .unwrap();
+        let pixels = render_to_vec(
+            renderer,
+            (100, 100).into(),
+            scale,
+            Transform::Normal,
+            Fourcc::Abgr8888,
+            std::iter::once(resize),
+        )
+        .unwrap();
+        let center = (50 * 100 + 50) * 4;
+        for (a, b) in pixels[center..center + 4]
+            .iter()
+            .zip(&expected[center..center + 4])
+        {
+            assert!(a.abs_diff(*b) <= 2, "HDR={hdr}: got {a}, expected {b}");
+        }
+    }
+
+    if let Some(mut renderer) = gpu::gles_renderer() {
+        for blend in [None, HDR_BLEND] {
+            blend::set_frame_blend(&mut renderer, blend);
+            check(&mut renderer, blend.is_some());
+        }
+    }
+    if let Some(mut renderer) = gpu::vulkan_renderer() {
+        for blend in [None, HDR_BLEND] {
+            blend::set_frame_blend_vulkan(&mut renderer, blend);
+            check(&mut renderer, blend.is_some());
+        }
+    }
 }
 
 /// Draws the framebuffer effect: the blur and postprocess programs that sit behind
@@ -1366,7 +1431,7 @@ fn framebuffer_effect_element() -> FramebufferEffectElement {
 /// element still refers to the texture would recreate it on the next render.
 struct Offscreen {
     _buffer: OffscreenBuffer,
-    texture: TtyOffscreen,
+    texture: AnimationTexture,
     geo: Rectangle<i32, Physical>,
 }
 

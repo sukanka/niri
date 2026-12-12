@@ -11,6 +11,7 @@ use smithay::gpu_span_location;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Size, Transform};
 
+use super::offscreen::AnimationTexture;
 use super::renderer::{AsGlesFrame, NiriRenderer};
 use super::shader_element::ShaderRenderElement;
 use super::shaders::{mat3_uniform, ProgramType, Shaders};
@@ -24,15 +25,9 @@ impl ResizeRenderElement {
     pub fn new(
         area: Rectangle<f64, Logical>,
         scale: Scale<f64>,
-        texture_prev: (
-            crate::backend::tty_renderer::TtyOffscreen,
-            Rectangle<i32, Physical>,
-        ),
+        texture_prev: (AnimationTexture, Rectangle<i32, Physical>),
         size_prev: Size<f64, Logical>,
-        texture_next: (
-            crate::backend::tty_renderer::TtyOffscreen,
-            Rectangle<i32, Physical>,
-        ),
+        texture_next: (AnimationTexture, Rectangle<i32, Physical>),
         size_next: Size<f64, Logical>,
         progress: f32,
         clamped_progress: f32,
@@ -42,8 +37,15 @@ impl ResizeRenderElement {
     ) -> Self {
         let curr_geo = area;
 
-        let (texture_prev, tex_prev_geo) = texture_prev;
         let (texture_next, tex_next_geo) = texture_next;
+        // The shader has a single blend epilogue. If the output changed space during
+        // a resize, keep animating the geometry without mixing unlike encodings.
+        let (texture_prev, tex_prev_geo, size_prev) = if texture_prev.0.color == texture_next.color
+        {
+            (texture_prev.0, texture_prev.1, size_prev)
+        } else {
+            (texture_next.clone(), tex_next_geo, size_next)
+        };
 
         let scale_prev = area.size / size_prev;
         let scale_next = area.size / size_next;

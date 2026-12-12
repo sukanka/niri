@@ -1,11 +1,13 @@
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::gles::{GlesFrame, GlesRenderer, GlesTexture};
-#[allow(unused_imports)]
-use smithay::backend::renderer::Frame;
+use smithay::backend::renderer::vulkan::VulkanFrame;
 use smithay::backend::renderer::{
     Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture,
 };
+use smithay::utils::{Buffer, Size};
 
+use super::blend::{ContentColor, ContentGamut, FrameBlendState, HdrPeak};
 use crate::backend::tty::{TtyFrame, TtyRenderer};
 use crate::backend::tty_renderer::TtyOffscreen;
 
@@ -133,9 +135,20 @@ impl AsVulkanRenderer for smithay::backend::renderer::vulkan::VulkanRenderer {
     }
 }
 
+/// Access to draw overrides without bypassing the outer MultiFrame's texture handling.
+pub enum NativeFrame<'a, 'frame, 'buffer> {
+    Gles(&'a mut GlesFrame<'frame, 'buffer>),
+    Vulkan(&'a mut VulkanFrame<'frame, 'buffer>),
+}
+
 /// The offscreen render target texture type of a renderer.
 pub trait HasOffscreen: Renderer {
     type Offscreen: Texture + Clone + Send + 'static;
+
+    fn native_frame<'a, 'f, 'b>(frame: &'a mut Self::Frame<'f, 'b>) -> NativeFrame<'a, 'f, 'b>
+    where
+        Self: 'f,
+        'b: 'f;
 
     /// Wraps the renderer's offscreen texture into the renderer-agnostic enum.
     fn wrap_offscreen(texture: Self::Offscreen) -> TtyOffscreen;
@@ -147,6 +160,14 @@ pub trait HasOffscreen: Renderer {
 
 impl HasOffscreen for GlesRenderer {
     type Offscreen = GlesTexture;
+
+    fn native_frame<'a, 'f, 'b>(frame: &'a mut Self::Frame<'f, 'b>) -> NativeFrame<'a, 'f, 'b>
+    where
+        Self: 'f,
+        'b: 'f,
+    {
+        NativeFrame::Gles(frame)
+    }
 
     fn wrap_offscreen(texture: GlesTexture) -> TtyOffscreen {
         TtyOffscreen::Gles(texture)
@@ -167,6 +188,17 @@ impl HasOffscreen for GlesRenderer {
 impl HasOffscreen for TtyRenderer<'_> {
     type Offscreen = crate::backend::tty_renderer::TtyOffscreen;
 
+    fn native_frame<'a, 'f, 'b>(frame: &'a mut Self::Frame<'f, 'b>) -> NativeFrame<'a, 'f, 'b>
+    where
+        Self: 'f,
+        'b: 'f,
+    {
+        match frame {
+            TtyFrame::Gles(multi) => NativeFrame::Gles(multi.as_mut()),
+            TtyFrame::Vulkan(multi) => NativeFrame::Vulkan(multi.as_mut()),
+        }
+    }
+
     fn wrap_offscreen(texture: TtyOffscreen) -> TtyOffscreen {
         texture
     }
@@ -183,6 +215,14 @@ impl HasOffscreen for TtyRenderer<'_> {
 impl HasOffscreen for smithay::backend::renderer::vulkan::VulkanRenderer {
     type Offscreen = smithay::backend::renderer::vulkan::VulkanTexture;
 
+    fn native_frame<'a, 'f, 'b>(frame: &'a mut Self::Frame<'f, 'b>) -> NativeFrame<'a, 'f, 'b>
+    where
+        Self: 'f,
+        'b: 'f,
+    {
+        NativeFrame::Vulkan(frame)
+    }
+
     fn wrap_offscreen(texture: Self::Offscreen) -> TtyOffscreen {
         TtyOffscreen::Vulkan(texture)
     }
@@ -196,6 +236,120 @@ impl HasOffscreen for smithay::backend::renderer::vulkan::VulkanRenderer {
 
     fn wrap_texture(texture: Self::TextureId) -> TtyOffscreen {
         TtyOffscreen::Vulkan(texture)
+    }
+}
+
+/// The requested precision is part of the cache key even if the allocation falls back.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct FrameColor {
+    pub hdr: bool,
+    pub ref_lum_scale: f32,
+}
+
+impl FrameColor {
+    /// Vulkan exposes the default texture parameters before rendering. On GLES the
+    /// blend state is available only on the actual frame created by the damage tracker.
+    pub fn for_renderer(renderer: &mut impl NiriRenderer) -> Option<Self> {
+        let renderer = renderer.as_vulkan_renderer()?;
+        Some(match renderer.default_color_params() {
+            Some(params) if params.hdr_pq > 0.5 => Self {
+                hdr: true,
+                ref_lum_scale: params.ref_lum_scale,
+            },
+            _ => Self::default(),
+        })
+    }
+
+    pub fn from_frame<R: HasOffscreen>(frame: &mut R::Frame<'_, '_>) -> Self {
+        match R::native_frame(frame) {
+            NativeFrame::Gles(frame) => Self::gles(frame),
+            NativeFrame::Vulkan(frame) => Self::vulkan(frame),
+        }
+    }
+
+    pub fn gles(frame: &GlesFrame) -> Self {
+        if frame
+            .egl_context()
+            .user_data()
+            .get::<FrameBlendState>()
+            .is_none()
+        {
+            return Self::default();
+        }
+        if FrameBlendState::is_hdr_frame(frame) {
+            Self {
+                hdr: true,
+                ref_lum_scale: FrameBlendState::ref_lum_scale(frame),
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    pub fn vulkan(frame: &VulkanFrame) -> Self {
+        let params = FrameBlendState::vulkan_params_for_content(frame, ContentColor::default());
+        if params.hdr_pq > 0.5 {
+            Self {
+                hdr: true,
+                ref_lum_scale: params.ref_lum_scale,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Composited pixels pass through unchanged in the same space. An element built
+    /// before the output blend was selected can still need the regular SDR encode.
+    pub fn for_draw(self, target: Self) -> Option<ContentColor> {
+        if !self.hdr {
+            return Some(ContentColor::default());
+        }
+        (self != target).then(|| ContentColor::HdrPq {
+            gamut: ContentGamut::Bt2020,
+            peak: HdrPeak::DisplayReferred,
+            ref_lum: (self.ref_lum_scale * 10000.).round().max(1.) as u32,
+        })
+    }
+
+    pub fn format(self) -> Fourcc {
+        if self.hdr {
+            Fourcc::Abgr16161616f
+        } else {
+            Fourcc::Abgr8888
+        }
+    }
+}
+
+/// A GLES texture can be sampleable but not color-renderable. Validate a non-default
+/// allocation before using it, including for effects that attach the texture themselves.
+pub(super) fn create_intermediate<R: NiriRenderer>(
+    renderer: &mut R,
+    format: Fourcc,
+    size: Size<i32, Buffer>,
+) -> Result<R::Offscreen, R::Error> {
+    let mut texture = renderer.create_buffer(format, size)?;
+    if format != Fourcc::Abgr8888 {
+        renderer.bind(&mut texture)?;
+    }
+    Ok(texture)
+}
+
+#[cfg(test)]
+pub(crate) fn supported_hdr_format(renderer: &mut impl NiriRenderer) -> Fourcc {
+    if create_intermediate(renderer, Fourcc::Abgr16161616f, (4, 4).into()).is_ok() {
+        Fourcc::Abgr16161616f
+    } else {
+        Fourcc::Abgr8888
+    }
+}
+
+pub(super) fn with_format_fallback<T, E>(
+    preferred: Fourcc,
+    mut create: impl FnMut(Fourcc) -> Result<T, E>,
+) -> Result<T, E> {
+    match create(preferred) {
+        Err(_) if preferred != Fourcc::Abgr8888 => create(Fourcc::Abgr8888),
+        result => result,
     }
 }
 

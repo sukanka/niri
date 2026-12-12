@@ -7,14 +7,17 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
+use smithay::backend::renderer::vulkan::{VulkanError, VulkanFrame, VulkanRenderer};
 use smithay::backend::renderer::{
-    ErasedContextId, Frame as _, FrameContext as _, ImportMem, Renderer, Texture,
+    ErasedContextId, Frame as _, FrameContext as _, Renderer, Texture,
 };
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
+use super::blend::{ContentColor, FrameBlendState};
 use super::memory::MemoryBuffer;
-use super::renderer::{NiriCaptureRenderer, NiriRenderer};
+use super::renderer::{HasOffscreen, NativeFrame, NiriCaptureRenderer, NiriRenderer};
+use super::shaders::Shaders;
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::backend::tty_renderer::{GlesApi, TtyOffscreen, VulkanApi};
 
@@ -25,6 +28,9 @@ pub struct TextureBuffer<T: Texture> {
     commit_counter: CommitCounter,
     renderer_context_id: ErasedContextId,
     texture: T,
+    /// The encoding of the stored pixels, independent of their memory format. `None` is
+    /// a numerical copy that must bypass even the renderer's default SDR transform.
+    content: Option<ContentColor>,
     portable: Option<Arc<PortablePixels>>,
     scale: Scale<f64>,
     transform: Transform,
@@ -58,6 +64,7 @@ impl<T: Texture + 'static> TextureBuffer<T> {
             commit_counter: CommitCounter::default(),
             renderer_context_id: renderer.context_id().map::<TtyOffscreen>().erased(),
             texture,
+            content: Some(ContentColor::default()),
             portable: None,
             scale: scale.into(),
             transform,
@@ -112,6 +119,20 @@ impl<T: Texture + 'static> TextureBuffer<T> {
         &self.texture
     }
 
+    pub(super) fn with_content_color(mut self, content: ContentColor) -> Self {
+        self.content = Some(content);
+        self
+    }
+
+    pub(super) fn for_copy(mut self) -> Self {
+        self.content = None;
+        self
+    }
+
+    pub(super) fn content_color(&self) -> Option<ContentColor> {
+        self.content
+    }
+
     /// Converts the texture type, keeping all buffer metadata.
     pub fn map_texture<U: Texture>(self, f: impl FnOnce(T) -> U) -> TextureBuffer<U> {
         TextureBuffer {
@@ -119,6 +140,7 @@ impl<T: Texture + 'static> TextureBuffer<T> {
             commit_counter: self.commit_counter,
             renderer_context_id: self.renderer_context_id,
             texture: f(self.texture),
+            content: self.content,
             portable: self.portable,
             scale: self.scale,
             transform: self.transform,
@@ -254,9 +276,55 @@ impl<T: Texture> Element for TextureRenderElement<T> {
     }
 }
 
+/// Override just this draw. Keep the outer frame for sampling so that a MultiTexture still
+/// goes through MultiFrame's import and synchronization, including during a raw freeze.
+pub(super) fn with_texture_color<'f, 'b: 'f, R: HasOffscreen + 'f, T>(
+    frame: &mut R::Frame<'f, 'b>,
+    content: Option<ContentColor>,
+    draw: impl FnOnce(&mut R::Frame<'f, 'b>) -> T,
+) -> T {
+    if content == Some(ContentColor::default()) {
+        return draw(frame);
+    }
+    match R::native_frame(frame) {
+        NativeFrame::Gles(gles) => {
+            let saved = gles.take_tex_program_override();
+            if let Some(content) = content {
+                // texture_hdr embeds the same niri_blend stage as clipped surfaces,
+                // including the PQ-to-SDR and extended-linear paths for captures.
+                if let Some(program) = Shaders::get_from_frame(gles).texture_hdr.clone() {
+                    let uniforms = FrameBlendState::uniforms_for_content(gles, content);
+                    crate::audit_texture_program!("texture_hdr");
+                    gles.override_default_tex_program(program, uniforms.into());
+                }
+            }
+            let result = draw(frame);
+            let NativeFrame::Gles(gles) = R::native_frame(frame) else {
+                unreachable!()
+            };
+            gles.set_tex_program_override(saved);
+            result
+        }
+        NativeFrame::Vulkan(vk) => {
+            let saved = vk.take_color_params_override();
+            // None would inherit the renderer's default transform on HDR frames.
+            let params = content
+                .map(|color| FrameBlendState::vulkan_params_for_content(vk, color))
+                .unwrap_or_default();
+            vk.set_color_params_override(Some(params));
+            let result = draw(frame);
+            let NativeFrame::Vulkan(vk) = R::native_frame(frame) else {
+                unreachable!()
+            };
+            vk.set_color_params_override(saved);
+            result
+        }
+    }
+}
+
 impl<R, T> RenderElement<R> for TextureRenderElement<T>
 where
-    R: Renderer<TextureId = T>,
+    R: HasOffscreen<TextureId = T>,
     T: Texture + 'static,
 {
     fn draw(
@@ -273,15 +341,17 @@ where
             return Ok(());
         }
 
-        frame.render_texture_from_to(
-            &self.buffer.texture,
-            src,
-            dest,
-            damage,
-            opaque_regions,
-            self.buffer.transform,
-            self.alpha,
-        )
+        with_texture_color::<R, _>(frame, self.buffer.content, |frame| {
+            frame.render_texture_from_to(
+                &self.buffer.texture,
+                src,
+                dest,
+                damage,
+                opaque_regions,
+                self.buffer.transform,
+                self.alpha,
+            )
+        })
     }
 
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
@@ -364,21 +434,60 @@ impl RenderElement<GlesRenderer> for UniversalTextureRenderElement {
             return Err(GlesError::MappingError);
         };
 
-        frame.render_texture_from_to(
-            &texture,
-            src,
-            dest,
-            damage,
-            opaque_regions,
-            buffer.texture_transform(),
-            self.0.alpha(),
-            None,
-            &[],
-        )
+        with_texture_color::<GlesRenderer, _>(frame, buffer.content, |frame| {
+            frame.render_texture_from_to(
+                &texture,
+                src,
+                dest,
+                damage,
+                opaque_regions,
+                buffer.texture_transform(),
+                self.0.alpha(),
+                None,
+                &[],
+            )
+        })
     }
 
     fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
         None
+    }
+}
+
+impl RenderElement<VulkanRenderer> for UniversalTextureRenderElement {
+    fn draw(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        src: Rectangle<f64, Buffer>,
+        dest: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&UserDataMap>,
+    ) -> Result<(), VulkanError> {
+        let buffer = self.0.buffer();
+        let context = frame.context_id().map::<TtyOffscreen>().erased();
+        let texture = buffer
+            .cached_texture(&context)
+            .map(Ok)
+            .unwrap_or_else(|| buffer.texture_for_renderer(frame.renderer().as_mut()))
+            .map_err(|err| {
+                warn!("error importing frozen texture: {err:#}");
+                VulkanError::ForeignTextureInPass
+            })?;
+        let TtyOffscreen::Vulkan(texture) = texture else {
+            return Err(VulkanError::ForeignTextureInPass);
+        };
+        with_texture_color::<VulkanRenderer, _>(frame, buffer.content, |frame| {
+            frame.render_texture_from_to(
+                &texture,
+                src,
+                dest,
+                damage,
+                opaque_regions,
+                buffer.texture_transform(),
+                self.0.alpha(),
+            )
+        })
     }
 }
 
@@ -400,15 +509,17 @@ impl<'render> RenderElement<TtyRenderer<'render>> for UniversalTextureRenderElem
         // its native handle can be sampled. Merely extracting MultiTexture::get skips that.
         if frame.context_id().map::<TtyOffscreen>().erased() == buffer.renderer_context_id {
             if let TtyOffscreen::Multi(texture) = buffer.texture() {
-                return frame.render_texture_from_to(
-                    texture,
-                    src,
-                    dest,
-                    damage,
-                    opaque_regions,
-                    transform,
-                    alpha,
-                );
+                return with_texture_color::<TtyRenderer, _>(frame, buffer.content, |frame| {
+                    frame.render_texture_from_to(
+                        texture,
+                        src,
+                        dest,
+                        damage,
+                        opaque_regions,
+                        transform,
+                        alpha,
+                    )
+                });
             }
         }
 
@@ -426,34 +537,18 @@ impl<'render> RenderElement<TtyRenderer<'render>> for UniversalTextureRenderElem
                 )
                 .map_err(Into::into)
             }
-            TtyFrame::Vulkan(multi) => {
-                let frame: &mut smithay::backend::renderer::vulkan::VulkanFrame<'_, '_> =
-                    multi.as_mut();
-                let texture = buffer.texture_for_renderer(frame.renderer().as_mut()).map_err(|err| {
-                    warn!("error importing frozen texture: {err:#}");
-                    TtyRendererError::Vulkan(smithay::backend::renderer::multigpu::Error::Render(
-                        smithay::backend::renderer::vulkan::VulkanError::ForeignTextureInPass,
-                    ))
-                })?;
-                let TtyOffscreen::Vulkan(texture) = texture else {
-                    unreachable!()
-                };
-                frame
-                    .render_texture_from_to(
-                        &texture,
-                        src,
-                        dest,
-                        damage,
-                        opaque_regions,
-                        transform,
-                        alpha,
-                    )
-                    .map_err(|err| {
-                        TtyRendererError::Vulkan(
-                            smithay::backend::renderer::multigpu::Error::Render(err),
-                        )
-                    })
-            }
+            TtyFrame::Vulkan(multi) => RenderElement::<VulkanRenderer>::draw(
+                self,
+                multi.as_mut(),
+                src,
+                dest,
+                damage,
+                opaque_regions,
+                None,
+            )
+            .map_err(|err| {
+                TtyRendererError::Vulkan(smithay::backend::renderer::multigpu::Error::Render(err))
+            }),
         }
     }
 
@@ -473,6 +568,43 @@ struct PortablePixels {
     size: Size<i32, Buffer>,
     flipped: bool,
     textures: Mutex<HashMap<ErasedContextId, TtyOffscreen>>,
+}
+
+impl PortablePixels {
+    fn import<R: NiriRenderer>(&self, renderer: &mut R) -> anyhow::Result<R::TextureId> {
+        // Render-target and memory-import support differ, notably on Vulkan. Quantize
+        // only the copy for this destination. The original backing can still migrate
+        // losslessly to a renderer with FP16 uploads.
+        if matches!(self.format, Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f)
+            && !renderer.mem_formats().any(|format| format == self.format)
+        {
+            let rgba: Vec<_> = self
+                .data
+                .chunks_exact(2)
+                .map(|bytes| half_to_unorm8(u16::from_ne_bytes([bytes[0], bytes[1]])))
+                .collect();
+            let format = if self.format == Fourcc::Abgr16161616f {
+                Fourcc::Abgr8888
+            } else {
+                Fourcc::Xbgr8888
+            };
+            return Ok(renderer.import_memory(&rgba, format, self.size, self.flipped)?);
+        }
+        Ok(renderer.import_memory(&self.data, self.format, self.size, self.flipped)?)
+    }
+}
+
+fn half_to_unorm8(bits: u16) -> u8 {
+    // Negative values, NaNs and all half subnormals round or clamp to zero. For
+    // positive normals below one, rebias the exponent and align the significand.
+    match bits {
+        0x0400..=0x3bff => {
+            let value = f32::from_bits((u32::from(bits) << 13) + ((127 - 15) << 23));
+            (value * 255. + 0.5) as u8
+        }
+        0x3c00..=0x7c00 => 255,
+        _ => 0,
+    }
 }
 
 #[derive(Default)]
@@ -584,19 +716,9 @@ impl TextureBuffer<TtyOffscreen> {
             return Ok(texture.clone());
         }
         let texture = if let Some(renderer) = renderer.as_gles_renderer() {
-            TtyOffscreen::Gles(renderer.import_memory(
-                &pixels.data,
-                pixels.format,
-                pixels.size,
-                pixels.flipped,
-            )?)
+            TtyOffscreen::Gles(pixels.import(renderer)?)
         } else if let Some(renderer) = renderer.as_vulkan_renderer() {
-            TtyOffscreen::Vulkan(renderer.import_memory(
-                &pixels.data,
-                pixels.format,
-                pixels.size,
-                pixels.flipped,
-            )?)
+            TtyOffscreen::Vulkan(pixels.import(renderer)?)
         } else {
             bail!("unsupported renderer for a frozen texture");
         };
@@ -717,7 +839,8 @@ fn download_pixels<R: NiriCaptureRenderer>(
                 1.,
                 Transform::Normal,
                 Vec::new(),
-            );
+            )
+            .for_copy();
             let element = TextureRenderElement::from_texture_buffer(
                 buffer,
                 (0., 0.),
@@ -752,7 +875,7 @@ fn download_pixels<R: NiriCaptureRenderer>(
 #[cfg(test)]
 mod tests {
     use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
-    use smithay::backend::renderer::ExportMem as _;
+    use smithay::backend::renderer::{ExportMem as _, ImportMem as _};
 
     use super::*;
 
@@ -877,6 +1000,88 @@ mod tests {
         assert!(local.portable.is_none());
         assert_eq!(rendered(&mut source, local.clone()), original);
         assert!(local.texture_for_renderer(&mut target).is_err());
+    }
+
+    #[test]
+    fn half_float_fallback_rounds_and_clamps() {
+        let values = [0xbc00, 0, 1, 0x3400, 0x3800, 0x3c00, 0x4400, 0x7c00, 0x7e00];
+        assert_eq!(
+            values.map(half_to_unorm8),
+            [0, 0, 0, 64, 128, 255, 255, 255, 0]
+        );
+    }
+
+    #[test]
+    fn portable_hdr_replay_converts_once_on_gles_and_vulkan() {
+        use smithay::wayland::color::management::ImageDescription;
+
+        use crate::render_helpers::blend::{set_frame_blend, set_frame_blend_vulkan};
+        use crate::tests::gpu;
+
+        let Some(mut source) = gpu::gles_renderer() else {
+            return;
+        };
+        let Some(mut target) = gpu::vulkan_renderer() else {
+            return;
+        };
+        if !source
+            .mem_formats()
+            .any(|format| format == Fourcc::Abgr16161616f)
+        {
+            return;
+        }
+        set_texture_portability(&mut source, true);
+        let pq = ContentColor::from_description(Some(ImageDescription::WINDOWS_BT2100));
+        let pixels = [0x3800u16, 0x3800, 0x3800, 0x3c00].repeat(4);
+        let buffer = TextureBuffer::from_memory(
+            &mut source,
+            bytemuck::cast_slice(&pixels),
+            Fourcc::Abgr16161616f,
+            (2, 2),
+            false,
+            1.,
+            Transform::Normal,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_content_color(pq)
+        .map_texture(TtyOffscreen::Gles);
+        assert_eq!(buffer.content_color(), Some(pq));
+        let element = UniversalTextureRenderElement(TextureRenderElement::from_texture_buffer(
+            buffer.clone(),
+            (0., 0.),
+            1.,
+            None,
+            None,
+            Kind::Unspecified,
+        ));
+        for blend in [Some((203., 1000.)), None, Some((203., 1000.))] {
+            set_frame_blend(&mut source, blend);
+            set_frame_blend_vulkan(&mut target, blend);
+            let expected = rendered(&mut source, buffer.clone());
+            if blend.is_some() {
+                assert!(expected[0].abs_diff(128) <= 1);
+            }
+            let actual = crate::render_helpers::render_to_vec(
+                &mut target,
+                (2, 2).into(),
+                Scale::from(1.),
+                Transform::Normal,
+                Fourcc::Abgr8888,
+                std::iter::once(&element),
+            )
+            .unwrap();
+            for (a, b) in actual.iter().zip(&expected) {
+                assert!(a.abs_diff(*b) <= 4, "{blend:?}: {actual:?} vs {expected:?}");
+            }
+        }
+        let backing = buffer.portable.as_ref().unwrap();
+        assert_eq!(backing.textures.lock().unwrap().len(), 1);
+        assert_eq!(backing.format, Fourcc::Abgr16161616f);
+        assert_eq!(
+            backing.data.as_ref(),
+            bytemuck::cast_slice::<u16, u8>(&pixels)
+        );
     }
 
     #[test]

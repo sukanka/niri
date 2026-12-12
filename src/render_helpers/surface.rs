@@ -1,3 +1,4 @@
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::utils::{import_surface, RendererSurfaceStateUserData};
@@ -5,13 +6,23 @@ use smithay::backend::renderer::{ImportAll, Renderer, Texture as _};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Scale, Transform};
 use smithay::wayland::color::management::ColorManagementSurfaceCachedState;
-use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
+use smithay::wayland::compositor::{with_surface_tree_downward, SurfaceData, TraversalAction};
 
 use super::blend::{BlendSurfaceRenderElement, ContentColor};
-use super::renderer::NiriRenderer;
+use super::renderer::{create_intermediate, with_format_fallback, NiriRenderer};
 use super::texture::{TextureBuffer, TextureRenderElement};
 use super::BakedBuffer;
 use crate::backend::tty_renderer::TtyOffscreen;
+
+fn surface_color(states: &SurfaceData) -> ContentColor {
+    ContentColor::from_description(
+        states
+            .cached_state
+            .get::<ColorManagementSurfaceCachedState>()
+            .current()
+            .description,
+    )
+}
 
 /// Renders elements from a surface tree as textures into `storage`.
 pub fn render_snapshot_from_surface_tree<R: NiriRenderer>(
@@ -68,20 +79,23 @@ pub fn render_snapshot_from_surface_tree<R: NiriRenderer>(
                 // Freeze every snapshot, including on a single GPU. A cloned imported texture
                 // still aliases client memory and cannot outlive this commit's Buffer or acquire
                 // a different submission's release fence when an animation samples it later.
-                let texture = match freeze_surface_texture(renderer, texture, source_buffer) {
-                    Ok(texture) => texture,
-                    Err(err) => {
-                        warn!("error freezing surface snapshot: {err:#}");
-                        return;
-                    }
-                };
+                let content = surface_color(states);
+                let texture =
+                    match freeze_surface_texture(renderer, texture, source_buffer, content) {
+                        Ok(texture) => texture,
+                        Err(err) => {
+                            warn!("error freezing surface snapshot: {err:#}");
+                            return;
+                        }
+                    };
                 let mut buffer = TextureBuffer::from_texture(
                     renderer,
                     texture,
                     f64::from(data.buffer_scale()),
                     data.buffer_transform(),
                     Vec::new(),
-                );
+                )
+                .with_content_color(content);
                 if let Err(err) = buffer.make_portable(renderer) {
                     warn!("error preserving surface snapshot for another GPU: {err:#}");
                 }
@@ -104,11 +118,13 @@ fn freeze_surface_texture<R: NiriRenderer>(
     renderer: &mut R,
     texture: &R::TextureId,
     source_buffer: &smithay::backend::renderer::utils::Buffer,
+    content: ContentColor,
 ) -> anyhow::Result<TtyOffscreen> {
     // Go through the full renderer, including MultiFrame's synchronization and import
     // preparation. Native texture-cache access can miss DMA fences or deferred CPU uploads.
     let source =
-        TextureBuffer::from_texture(renderer, texture.clone(), 1., Transform::Normal, Vec::new());
+        TextureBuffer::from_texture(renderer, texture.clone(), 1., Transform::Normal, Vec::new())
+            .for_copy();
     let element = TextureRenderElement::from_texture_buffer(
         source,
         (0., 0.),
@@ -117,22 +133,29 @@ fn freeze_surface_texture<R: NiriRenderer>(
         None,
         Kind::Unspecified,
     );
-    let (texture, _sync) = source_buffer.with_read_source(|| {
-        super::render_to_texture(
+    let size = texture.size();
+    let preferred = match content {
+        ContentColor::Sdr { .. } => texture.format().unwrap_or(Fourcc::Abgr8888),
+        ContentColor::HdrPq { .. } | ContentColor::Linear { .. } => Fourcc::Abgr16161616f,
+    };
+    let mut frozen = with_format_fallback(preferred, |format| {
+        create_intermediate(renderer, format, size)
+    })?;
+    // Only the actual client read belongs to the source buffer's release fence. A failed
+    // allocation must not trigger a second draw or circumvent MultiFrame synchronization.
+    let mut target = renderer.bind(&mut frozen)?;
+    let _sync = source_buffer.with_read_source(|| {
+        super::render_elements(
             renderer,
-            texture
-                .size()
-                .to_logical(1, Transform::Normal)
-                .to_physical(1),
+            &mut target,
+            size.to_logical(1, Transform::Normal).to_physical(1),
             Scale::from(1.),
             Transform::Normal,
-            texture
-                .format()
-                .unwrap_or(smithay::backend::allocator::Fourcc::Abgr8888),
             std::iter::once(element),
         )
     })?;
-    Ok(texture)
+    drop(target);
+    Ok(R::wrap_offscreen(frozen))
 }
 
 pub fn push_elements_from_surface_tree<R>(
@@ -183,16 +206,7 @@ pub fn push_elements_from_surface_tree<R>(
                 };
 
                 if has_view {
-                    // Content carrying an HDR image description is already encoded in the
-                    // output blend space and must not be re-encoded when composited;
-                    // Windows-scRGB content instead needs the dedicated absolute encode.
-                    let content = ContentColor::from_description(
-                        states
-                            .cached_state
-                            .get::<ColorManagementSurfaceCachedState>()
-                            .current()
-                            .description,
-                    );
+                    let content = surface_color(states);
 
                     match WaylandSurfaceRenderElement::from_surface(
                         renderer, surface, states, location, alpha, kind,
@@ -214,7 +228,6 @@ pub fn push_elements_from_surface_tree<R>(
 mod tests {
     use std::sync::Arc;
 
-    use smithay::backend::allocator::Fourcc;
     use smithay::backend::egl::native::EGLSurfacelessDisplay;
     use smithay::backend::egl::{EGLContext, EGLDisplay};
     use smithay::backend::renderer::gles::GlesRenderer;
@@ -236,6 +249,120 @@ mod tests {
             _: &wayland_server::DisplayHandle,
             _: &mut wayland_server::DataInit<'_, Self>,
         ) {
+        }
+    }
+
+    #[test]
+    fn frozen_surface_matches_live_color_across_output_and_capture() {
+        use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
+            Primaries, RenderIntent, TransferFunction,
+        };
+        use wayland_client::protocol::wl_shm;
+
+        use crate::render_helpers::blend::{set_frame_blend, set_sdr_capture_blend};
+        use crate::render_helpers::{render_to_vec, ToRenderElement as _};
+        use crate::tests::{gpu, Fixture};
+
+        let Some(mut renderer) = gpu::gles_renderer() else {
+            return;
+        };
+        let hdr_format = crate::render_helpers::renderer::supported_hdr_format(&mut renderer);
+        for kind in ["sRGB", "PQ", "scRGB"] {
+            let mut f = Fixture::new();
+            f.add_output(1, (100, 100));
+            let id = f.add_client();
+            let window = f.client(id).create_window();
+            let surface = window.surface.clone();
+            window.commit();
+            f.roundtrip(id);
+            match kind {
+                "PQ" => f.client(id).create_and_attach_hdr_description(
+                    &surface,
+                    TransferFunction::St2084Pq,
+                    Primaries::Bt2020,
+                    RenderIntent::Perceptual,
+                ),
+                "scRGB" => f.client(id).create_and_attach_scrgb_description(&surface),
+                _ => (),
+            }
+            let window = f.client(id).window(&surface);
+            window.set_size(3, 1);
+            window.attach_shm_pixels(
+                3,
+                1,
+                wl_shm::Format::Argb8888,
+                &[32, 32, 32, 255, 128, 128, 128, 255, 192, 192, 192, 255],
+            );
+            window.ack_last_and_commit();
+            f.double_roundtrip(id);
+            let surface = f
+                .niri()
+                .layout
+                .focus()
+                .unwrap()
+                .toplevel()
+                .wl_surface()
+                .clone();
+            let scale = Scale::from(1.);
+            set_frame_blend(&mut renderer, Some((300., 700.)));
+            let mut frozen = Vec::new();
+            render_snapshot_from_surface_tree(
+                &mut renderer,
+                &surface,
+                Point::default(),
+                &mut frozen,
+            );
+            let mut live = Vec::new();
+            push_elements_from_surface_tree(
+                &mut renderer,
+                &surface,
+                Point::default(),
+                scale,
+                1.,
+                Kind::Unspecified,
+                &mut |element| live.push(element),
+            );
+            assert_eq!((live.len(), frozen.len()), (1, 1));
+            assert_eq!(frozen[0].buffer.content_color(), Some(live[0].content()));
+            if kind != "sRGB" {
+                assert!(!matches!(live[0].content(), ContentColor::Sdr { .. }));
+                assert_eq!(frozen[0].buffer.texture().format(), Some(hdr_format));
+            }
+            let replay =
+                frozen[0].to_render_element(Point::default(), scale, 1., Kind::Unspecified);
+            for output in [Some((203., 1000.)), None, Some((300., 600.))] {
+                if output.is_some() {
+                    set_frame_blend(&mut renderer, output);
+                } else {
+                    set_sdr_capture_blend(&mut renderer, 160.);
+                }
+                let expected = render_to_vec(
+                    &mut renderer,
+                    (3, 1).into(),
+                    scale,
+                    Transform::Normal,
+                    Fourcc::Abgr8888,
+                    live.iter(),
+                )
+                .unwrap();
+                let actual = render_to_vec(
+                    &mut renderer,
+                    (3, 1).into(),
+                    scale,
+                    Transform::Normal,
+                    Fourcc::Abgr8888,
+                    std::iter::once(&replay),
+                )
+                .unwrap();
+                assert!(expected[8] > expected[0]);
+                for (a, b) in actual.iter().zip(&expected) {
+                    assert!(
+                        a.abs_diff(*b) <= 2,
+                        "{kind} {output:?}: {actual:?} vs {expected:?}"
+                    );
+                }
+                gpu::check_gl_error(&mut renderer).unwrap();
+            }
         }
     }
 
@@ -271,10 +398,11 @@ mod tests {
         let source = renderer
             .import_memory(&[255, 0, 0, 255], Fourcc::Abgr8888, (1, 1).into(), false)
             .unwrap();
-        let snapshot = freeze_surface_texture(&mut renderer, &source, &buffer)
-            .unwrap()
-            .into_gles()
-            .unwrap();
+        let snapshot =
+            freeze_surface_texture(&mut renderer, &source, &buffer, ContentColor::default())
+                .unwrap()
+                .into_gles()
+                .unwrap();
         assert_ne!(snapshot.tex_id(), source.tex_id());
         renderer
             .update_memory(
