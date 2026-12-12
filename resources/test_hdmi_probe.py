@@ -17,12 +17,25 @@ else:
 LLDV = "46d00003" + "00" * 23
 HDR10 = "000000000200" + "00" * 26
 EDID = """
+  Vendor-Specific Data Block (HDMI Forum), OUI C4-5D-D8:
+    Version: 1
+    Supports 12-bits/component Deep Color 4:2:0 Pixel Encoding
+    Supports Auto Low-Latency Mode
+    Supports 10 bpc Compressed Video Transport
+    Supports 12 bpc Compressed Video Transport
     Max Fixed Rate Link: 3 and 6 Gbps per lane on 3 lanes, 6, 8, 10 and 12 Gbps on 4 lanes
     VRRmin: 48 Hz
     VRRmax: 240 Hz
     Supports VESA DSC 1.2a compression
     DSC Max Slices: up to 8 slices and up to (340 MHz/Ksliceadjust) pixel clock per slice
     DSC Max Fixed Rate Link: 3 and 6 Gbps per lane on 3 lanes, 6 and 8 Gbps on 4 lanes
+"""
+DV = """
+  Vendor-Specific Video Data Block (Dolby), OUI 00-D0-46:
+    Version: 2 (12 bytes)
+    DM Version: 5.x
+    Interface: Low-Latency + Low-Latency-HDMI
+    Supports 10b 12b 444: 12 bit
 """
 
 
@@ -127,6 +140,36 @@ class SignalTests(unittest.TestCase):
                 probe.parse_modetest(text, "HDMI-A-1", "72")
 
 
+class DolbyEdidTests(unittest.TestCase):
+    def test_only_the_dolby_video_block_supplies_444_depth(self):
+        for text in (
+            EDID,
+            DV.replace("00-D0-46", "00-00-1A"),
+            DV.replace("Video Data", "Audio Data"),
+            DV.replace("Version: 2", "Version: 1"),
+            DV + DV,
+            DV + "    Supports 10b 12b 444: 10 bit\n",
+            DV.replace("12 bit", "10 bit or 12 bit"),
+            DV.replace("    Supports", "  Video Capability Data Block:\n    Supports"),
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(probe.parse_edid(text).get("dv_444_bpc"))
+
+    def test_interfaces_and_unavailable_depths(self):
+        for prefix in ("", "Standard + "):
+            for suffix in ("", " + Low-Latency-HDMI"):
+                interface = prefix + "Low-Latency" + suffix
+                text = DV.replace("Low-Latency + Low-Latency-HDMI", interface)
+                caps = probe.parse_edid(text)
+                self.assertEqual(caps["dv_version"], 2)
+                self.assertIs(caps["dv_low_latency"], True)
+                self.assertIs(caps["dv_low_latency_hdmi"], bool(suffix))
+        for depth, supported in (("Not supported", False), ("Reserved", None)):
+            caps = probe.parse_edid(DV.replace("12 bit", depth))
+            self.assertIs(caps["dv_444_supported"], supported)
+            self.assertIsNone(caps["dv_444_bpc"])
+
+
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         self.output = {
@@ -227,6 +270,67 @@ class ProbeTests(unittest.TestCase):
             report["rgb_4k240"]["active_gbps_by_bpc"]["10"], 59.71968
         )
         self.assertTrue(report["rgb_4k240"]["requires_dsc_at_frl48"])
+
+    def test_dv_depth_comparison_is_separate_from_signalling(self):
+        for advertised, actual in ((12, 10), (10, 12), (12, 12), (10, 10)):
+            edid = EDID + DV.replace("12 bit", f"{advertised} bit")
+            link = {"chroma": "4:4:4", "bpc": actual, "dsc": True, "format": None}
+            with patch.object(probe, "physical_link", return_value=link):
+                code, report = self.cli(connector(), edid)
+            self.assertEqual((code, report["check"]["status"]), (0, "ok"))
+            self.assertEqual(
+                report["dv_444_check"],
+                {
+                    "status": "match" if advertised == actual else "mismatch",
+                    "advertised_bpc": advertised,
+                    "actual_bpc": actual,
+                },
+            )
+            output = StringIO()
+            with redirect_stdout(output):
+                probe.show(report)
+            if advertised == actual:
+                self.assertFalse(report["warnings"])
+                self.assertIn("4:4:4 bit depth matches", output.getvalue())
+            else:
+                (warning,) = report["warnings"]
+                self.assertIn("LLDV 4:4:4 bit depth mismatch", warning)
+                self.assertIn(f"advertises {advertised} bpc", warning)
+                self.assertIn(f"reports {actual} bpc", warning)
+                self.assertIn(warning, output.getvalue())
+
+    def test_no_comparison_without_confirmed_lldv_and_444_depth(self):
+        link = {"chroma": "4:4:4", "bpc": 10}
+        for edid, physical in (
+            (EDID, link),
+            (DV.replace(" + Low-Latency-HDMI", ""), link),
+            (DV.replace("Interface:", "Other:"), link),
+            (DV.replace("12 bit", "Reserved"), link),
+            (DV, {"bpc": 10}),
+            (DV, dict(link, chroma="4:2:2")),
+            (DV, dict(link, chroma="4:2:0")),
+            (DV, dict(link, bpc=None)),
+            (DV, dict(link, bpc=8)),
+        ):
+            with patch.object(probe, "physical_link", return_value=physical):
+                code, report = self.cli(connector(), edid)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["dv_444_check"]["status"], "unknown")
+            self.assertFalse(report["warnings"])
+
+        with patch.object(probe, "physical_link", return_value=link):
+            for drm, active, expected in (
+                (connector(vsif=""), True, 1),
+                (connector(), False, 2),
+            ):
+                code, report = self.cli(drm, DV, active=active)
+                self.assertEqual(code, expected)
+                self.assertEqual(report["dv_444_check"]["status"], "unknown")
+            self.row["hdr_signal"] = "hdr10"
+            code, report = self.cli(connector(vsif="", hdr=HDR10), DV)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["dv_444_check"]["status"], "unknown")
+            self.assertFalse(report["warnings"])
 
     def test_sdr_and_unknown_hdr_are_not_inferred_from_request(self):
         del self.row["hdr_signal"]

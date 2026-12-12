@@ -179,6 +179,41 @@ def check_signal(signal, props):
     return {"status": status, "mismatches": errors, "unknown": unknown}
 
 
+def _dv_v2(text):
+    # Deep Color, ALLM and compressed transport belong to other CTA blocks.
+    parts = re.split(r"(?m)^[ \t]*([^:\n]+):[ \t]*$", text)
+    blocks = [
+        body
+        for title, body in zip(parts[1::2], parts[2::2])
+        if title == "Vendor-Specific Video Data Block (Dolby), OUI 00-D0-46"
+    ]
+    if len(blocks) != 1:
+        return {}
+
+    def field(key):
+        values = re.findall(rf"(?m)^[ \t]*{key}:(.*)$", blocks[0])
+        return values[0].strip() if len(values) == 1 else None
+
+    if field("Version") not in ("2", "2 (12 bytes)"):
+        return {}
+    interface = re.fullmatch(
+        r"(?:Standard \+ )?Low-Latency( \+ Low-Latency-HDMI)?", field("Interface") or ""
+    )
+    depth = field("Supports 10b 12b 444")
+    bpc = {"10 bit": 10, "12 bit": 12}.get(depth)
+    return {
+        "dv_version": 2,
+        "dv_low_latency": True if interface else None,
+        "dv_low_latency_hdmi": bool(interface[1]) if interface else None,
+        "dv_444_supported": True
+        if bpc
+        else False
+        if depth == "Not supported"
+        else None,
+        "dv_444_bpc": bpc,
+    }
+
+
 def parse_edid(text):
     def field(pattern):
         match = re.search(r"(?m)^[ \t]*" + pattern, text)
@@ -196,6 +231,26 @@ def parse_edid(text):
         "dsc_max_slices": int(field(r"DSC Max Slices: up to (\d+)") or 0) or None,
         "vrr_min_hz": int(field(r"VRRmin: (\d+) Hz") or 0) or None,
         "vrr_max_hz": int(field(r"VRRmax: (\d+) Hz") or 0) or None,
+        **_dv_v2(text),
+    }
+
+
+def check_dv_444(signal, check, edid, physical):
+    advertised = edid.get("dv_444_bpc")
+    actual = physical.get("bpc")
+    if (
+        signal != "ll-dv"
+        or check["status"] != "ok"
+        or edid.get("dv_low_latency_hdmi") is not True
+        or advertised not in (10, 12)
+        or physical.get("chroma") != "4:4:4"
+        or actual not in (10, 12)
+    ):
+        return {"status": "unknown"}
+    return {
+        "status": "match" if advertised == actual else "mismatch",
+        "advertised_bpc": advertised,
+        "actual_bpc": actual,
     }
 
 
@@ -239,6 +294,21 @@ def probe(name):
         warnings.append("No confirmed active CRTC and submitted frame")
     if crtc["vrr_enabled"] is not None and niri["vrr_enabled"] != crtc["vrr_enabled"]:
         warnings.append("DRM VRR_ENABLED differs from niri's last submitted frame")
+    signal = niri["committed_signal"] if active else None
+    check = check_signal(signal, props)
+    physical = (
+        physical_link(driver, card, name, niri["mode"])
+        if active
+        else dict.fromkeys(("bpc", "format", "frl", "dsc"))
+    )
+    caps = parse_edid(edid)
+    dv = check_dv_444(signal, check, caps, physical)
+    if dv["status"] == "mismatch":
+        warnings.append(
+            "Warning — LLDV 4:4:4 bit depth mismatch. "
+            f"Dolby Vision EDID advertises {dv['advertised_bpc']} bpc, "
+            f"the active HDMI link reports {dv['actual_bpc']} bpc."
+        )
     return {
         "output": name,
         "niri": niri,
@@ -246,11 +316,10 @@ def probe(name):
         "connector_id": connector_id,
         "drm": props,
         "crtc": crtc,
-        "check": check_signal(niri["committed_signal"] if active else None, props),
-        "physical": physical_link(driver, card, name, niri["mode"])
-        if active
-        else dict.fromkeys(("bpc", "format", "frl", "dsc")),
-        "edid": parse_edid(edid),
+        "check": check,
+        "physical": physical,
+        "edid": caps,
+        "dv_444_check": dv,
         "rgb_4k240": rgb_4k240(),
         "warnings": warnings,
     }
@@ -304,6 +373,9 @@ def show(report):
         print("  unverified — " + ", ".join(check["unknown"]))
     print("Physical HDMI (driver readback)", fields(report["physical"]))
     print("EDID advertised", fields(report["edid"]))
+    dv = report["dv_444_check"]
+    if dv["status"] == "match":
+        print(f"LLDV 4:4:4 bit depth matches the EDID ({dv['actual_bpc']} bpc)")
     estimate = report["rgb_4k240"]
     rates = ", ".join(
         f"{b} bpc {g:.2f}" for b, g in estimate["active_gbps_by_bpc"].items()
