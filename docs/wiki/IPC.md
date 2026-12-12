@@ -23,6 +23,8 @@ The response reports the composition render node, the DRM node driving the outpu
 
 `last_frame` describes the most recent frame successfully submitted to DRM, including direct scanout and the actual submitted presentation mode (`VSync` or `Async`, which allows tearing), rather than a requested tearing hint.
 It may precede a configuration change and need not have been presented yet.
+`last_frame.mode` gives the DRM mode at that submission. Compare its width, height and `refresh_rate` in millihertz with `niri msg --json outputs`, which may already reflect a pending change.
+Older versions omit the mode. A successful monitor power-off clears the frame until the next submission.
 `scanout_failures` contains distinct failures observed for any render element, not just the main window; it is not an exhaustive explanation of composition, and an empty list does not prove direct scanout.
 `last_frame`, `vrr_enabled` and `hdr_enabled` are `null` before the first successful submission and on nested or headless backends.
 This is a status snapshot, not an FPS or latency measurement.
@@ -33,6 +35,7 @@ For [HDR outputs](./Configuration:-Outputs.md#checking-hdr-output), `hdr_details
 - `linear_blending_active` reports whether the GPU used linear blending on the last successfully submitted frame. It's omitted before the first submission and when that frame wasn't PQ.
 
 The two can differ during a config change or after a fallback to PQ blending. A `false` value for `linear_blending_active` alone doesn't mean the GPU lacks FP16 support.
+Similarly, `dither_requested` tracks the configuration and `dither_active` describes the final encode on the last submitted PQ frame. Dithering requires active linear blending and a 10-bit composition buffer.
 
 For a committed [LLDV signal](./Configuration:-Outputs.md#low-latency-dolby-vision), `hdr_details.hdmi_link_mode` reports how niri requested the HDMI link.
 
@@ -50,7 +53,19 @@ The fields `transfer`, `primaries`, `reference_luminance` and `peak_luminance` d
 `tone_mapping` reports whether the compositor's color transform calls for tone mapping after adjusting for reference white. It says nothing about tone mapping inside the player or display.
 Windowed playback, a locked session or an always-on HDR desktop without a fullscreen HDR surface can all leave this object absent. See [Checking Dolby Vision playback](./Development:-Developing-niri.md#checking-dolby-vision-playback).
 
-Older JSON clients can ignore the new fields. When reading older replies, treat missing fields or a missing `hdr_details` object as unknown, not `false`.
+With [automatic signal selection](./Configuration:-Outputs.md#automatic-signal-selection), `hdr_details.content_hint` records the applicable player hint on the last submitted frame. `auto` means that no override applied. `requested_signal` gives the resolved HDR transport.
+
+Players can run `niri msg action set-window-hdr-content --id 42 dolby-vision` or send the equivalent request below.
+
+```json
+{ "Action": { "SetWindowHdrContent": { "id": 42, "content": "dolby-vision" } } }
+```
+
+Replace `42` with the mapped window ID from `niri msg --json windows`. Allowed hints are `auto` (clear), `sdr`, `hdr10` and `dolby-vision`.
+The hint belongs to the window mapping and can be updated while the window is in the background. It expires on unmap. An expired ID returns an error so a player can locate its new window.
+Only applications with access to the niri IPC socket can submit a hint. It conveys a content type and contains no RPU data.
+
+Older JSON clients can ignore the new fields. When reading older replies, treat missing fields or a missing `hdr_details` object as unknown.
 
 ### Event Stream
 

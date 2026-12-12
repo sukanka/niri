@@ -21,10 +21,13 @@ output "eDP-1" {
 }
 
 // Uncomment for a compatible NVIDIA HDMI output and Dolby Vision v2 display.
+// To follow mpv, use mode="auto" and signal "auto" together and run
+// mpv --fullscreen --vo=gpu-next --target-colorspace-hint=yes --script=resources/niri-dovi.lua clip.mkv
 // output "HDMI-A-1" {
 //     hdr mode="on" {
 //         signal "ll-dv"
 //         linear-blending true
+//         dither true
 //     }
 // }
 

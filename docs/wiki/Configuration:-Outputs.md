@@ -401,6 +401,10 @@ A value of 1.0 represents 100 nits (100 cd/m²). Niri encodes the result to PQ o
 If the buffer is unavailable, niri logs a warning and uses PQ blending.
 If rendering fails, niri discards the incomplete frame and redraws in PQ.
 
+`dither true` inside `hdr` enables ordered dithering when this linear pass encodes a 10-bit output. It defaults to `false`.
+The 8×8 pattern stays fixed on the screen and uses the same threshold for all channels. This reduces banding without adding temporal noise.
+It has no effect with PQ blending, on an 8-bit framebuffer, or on screenshots and screencasts.
+
 Normally, HDR10 allows direct scanout when the hardware can apply the required color transform.
 Linear blending and [LLDV](#low-latency-dolby-vision) each force composition of the whole frame, including the cursor.
 While either is active, niri disables direct scanout, overlay and cursor planes, and [`scanout-post-blend-encode`](./Configuration:-Debug-Options.md#scanout-post-blend-encode).
@@ -437,8 +441,9 @@ The separate [`max-bpc`](#max-bpc) limit is optional. When present, niri raises 
 Switching back to HDR10 or SDR clears the Dolby Vision InfoFrame and restores the original HDMI format and depth settings.
 Changing only `signal` preserves the Wayland output and its layer surfaces.
 
-After a rejection, niri retries the explicit request when the display mode, `hdr` or `max-bpc` changes or the output is recreated.
-Temporary failures such as a busy DRM device or a VT switch defer the current attempt.
+Niri remembers rejected settings separately for fixed refresh and VRR. This allows one state to use an explicit link while the other uses automatic settings.
+Changing the display mode, `hdr` or `max-bpc`, reactivating a session, or waking a successfully powered-off monitor allows a fresh attempt.
+A busy device or a VT switch defers the current attempt.
 
 Once an LLDV frame is committed, niri advertises the display's Dolby Vision target primaries to Wayland clients in both PQ and [linear blending](#linear-blending) modes.
 A player can then map colors to the display's gamut inside the BT.2020 container.
@@ -451,6 +456,28 @@ PQ blending skips this final step.
 The player must decode the video, apply any Dolby Vision processing and describe the resulting pixels to niri.
 Niri neither processes nor forwards RPU metadata and doesn't decode enhancement layers.
 See [Checking Dolby Vision playback](./Development:-Developing-niri.md#checking-dolby-vision-playback).
+
+#### Automatic signal selection
+
+Use `signal "auto"` with a [player that sends content hints](./Development:-Developing-niri.md#automatic-signal-selection-with-mpv) to switch between SDR, HDR10 and LLDV on one output.
+
+```kdl
+output "HDMI-A-1" {
+    hdr mode="auto" {
+        signal "auto"
+        linear-blending true
+        dither true
+    }
+}
+```
+
+`mode` controls when HDR is active. `signal` selects the transport while HDR is active.
+Niri requests LLDV only when the active fullscreen window supplies both a Dolby Vision hint and a mapped PQ surface, possibly on a subsurface. The normal capability checks and [fallback sequence](#low-latency-dolby-vision) still apply.
+Other HDR content, including unhinted PQ, uses HDR10. A hint alone cannot turn SDR pixels into HDR.
+
+In `mode="auto"`, an SDR hint keeps the output in SDR even when the player initially converted that video to PQ. The player receives an SDR preference.
+In `mode="on"`, HDR stays enabled and the baseline signal is HDR10. Leaving fullscreen, locking the session or removing the window ends the automatic LLDV selection.
+Fixed `signal "hdr10"` and `signal "ll-dv"` settings ignore player hints.
 
 #### Luminance
 
@@ -489,9 +516,11 @@ When available, `hdr_details` includes the following fields.
 
 | Fields                                               | What to check                                                 |
 | ---------------------------------------------------- | ------------------------------------------------------------- |
-| `requested_signal`, `fallback_reason`                | What the config requested and why it may have failed          |
+| `requested_signal`, `fallback_reason`                | Selected HDR transport and reason for a signal fallback       |
+| `content_hint`                                       | Player hint resolved for the last frame in automatic mode     |
 | `linear_blending_requested`                          | Whether the current HDR config requests linear blending       |
 | `linear_blending_active`                             | Whether the submitted PQ frame used linear blending           |
+| `dither_requested`, `dither_active`                  | Configured and submitted 10-bit PQ dithering                  |
 | `framebuffer_format`                                 | The compositor's buffer format, independent of direct scanout |
 | `reference_luminance`, `target_peak_luminance`       | The committed SDR white and tone mapping target in cd/m²      |
 | `edid_peak_luminance`, `dolby_vision_peak_luminance` | The peaks advertised by the two EDID blocks                   |
