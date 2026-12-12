@@ -503,6 +503,8 @@ struct VrrFailure {
     remaining: u8,
     /// Until this test succeeds Smithay still has a rejected VRR value staged.
     restore: Option<bool>,
+    /// A later client update can recover even after automatic redraws stop.
+    restore_on_damage: bool,
 }
 
 impl VrrFailure {
@@ -526,6 +528,7 @@ impl VrrFailure {
             color,
             remaining,
             restore: previous.and_then(|f| f.restore_for(color)),
+            restore_on_damage: temporary && previous.and_then(|f| f.restore_for(color)).is_some(),
         }
     }
 
@@ -558,6 +561,7 @@ impl VrrFailure {
             color,
             remaining: Self::TEST_LIMIT,
             restore: Some(submitted),
+            restore_on_damage: false,
         })
     }
 
@@ -586,7 +590,7 @@ fn stage_vrr(
         *failure = None;
         return Ok(None);
     }
-    if failure.is_some_and(|f| !f.can_retry(requested, color)) {
+    if failure.is_some_and(|f| !f.can_retry(requested, color) && !f.restore_on_damage) {
         return Ok(None);
     }
     if let Err(err) = test(target) {
@@ -3830,7 +3834,10 @@ impl Tty {
         let Some(surface) = device.surfaces.get_mut(&tty_state.crtc) else {
             return;
         };
-        if surface.was_locked == Some(locked) && !surface.retry_vrr() {
+        if surface.was_locked == Some(locked)
+            && !surface.retry_vrr()
+            && !surface.vrr_failure.is_some_and(|f| f.restore_on_damage)
+        {
             return;
         }
         surface.was_locked = Some(locked);
@@ -5794,6 +5801,10 @@ fn vrr_only_change(
     staged != submitted && current == pending && !frame_in_flight && !recovering
 }
 
+fn retry_wake_without_vrr(cleared: bool, staged: bool, in_flight: bool, recovering: bool) -> bool {
+    cleared && staged && !in_flight && !recovering
+}
+
 /// Only queue_frame and the dequeue inside frame_submitted attempt a real flip.
 fn recover_after_submission_error(
     surface: &mut Surface,
@@ -5803,24 +5814,28 @@ fn recover_after_submission_error(
 ) {
     let compositor = &surface.compositor;
     let staged = compositor.vrr_enabled();
-    if vrr_only_change(
-        submitted_vrr,
-        staged,
-        (compositor.current_mode(), compositor.current_color_state()),
-        (compositor.pending_mode(), attempted),
-        compositor.queued_frame().is_some() || compositor.pending_frame().is_some(),
-        surface.hdr_vsif_recovery.in_progress(),
-    ) {
+    let in_flight = compositor.queued_frame().is_some() || compositor.pending_frame().is_some();
+    let recovering = surface.hdr_vsif_recovery.in_progress();
+    // A cleared CRTC has no live mode or VRR value. Give the same pending mode and
+    // signal one chance at fixed refresh before rejecting their color transport.
+    let wake = retry_wake_without_vrr(surface.flip_boundary.cleared, staged, in_flight, recovering);
+    if wake
+        || vrr_only_change(
+            submitted_vrr,
+            staged,
+            (compositor.current_mode(), compositor.current_color_state()),
+            (compositor.pending_mode(), attempted),
+            in_flight,
+            recovering,
+        )
+    {
+        let restore = !wake && submitted_vrr;
         // This includes unchanged LLDV. Do not advance its link fallback on a
         // VRR-only failure, even if the driver requires a modeset for VRR.
-        if let Some(failure) =
-            VrrFailure::rejected_submission(submitted_vrr, staged, attempted, err)
-        {
+        if let Some(failure) = VrrFailure::rejected_submission(restore, staged, attempted, err) {
             warn!(
                 connector = surface.name.connector,
-                staged,
-                submitted_vrr,
-                "VRR submission failed, restoring the last submitted setting: {err:?}"
+                staged, restore, "VRR submission failed, testing fallback: {err:?}"
             );
             // The next redraw tests the rollback before rendering, even when idle.
             surface.vrr_failure = Some(failure);
@@ -7717,10 +7732,23 @@ mod tests {
                 assert_eq!(failure.unwrap().restore_for(color), Some(false));
             }
             assert!(!failure.unwrap().can_retry(true, color));
-            assert_eq!(
-                stage_vrr(&mut failure, true, true, color, |_| unreachable!()).unwrap(),
-                None
-            );
+            if temporary {
+                // Running out of scheduled retries must not block a new client update.
+                let mut redraw = failure;
+                let restored = stage_vrr(&mut redraw, true, true, color, |value| {
+                    assert!(!value);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(restored, Some(false));
+                assert!(!redraw.unwrap().can_retry(true, color));
+                assert!(!redraw.unwrap().restore_on_damage);
+            } else {
+                assert_eq!(
+                    stage_vrr(&mut failure, true, true, color, |_| unreachable!()).unwrap(),
+                    None
+                );
+            }
             assert_eq!(failure.unwrap().restore_for(color), Some(false));
             assert_eq!(failure.unwrap().restore_for(other), None);
             assert!(failure.unwrap().can_retry(true, other));
@@ -7731,6 +7759,16 @@ mod tests {
             );
             assert!(failure.is_none());
         }
+    }
+
+    #[test]
+    fn first_wake_flip_may_fall_back_to_fixed_refresh_once() {
+        use super::retry_wake_without_vrr;
+        assert!(retry_wake_without_vrr(true, true, false, false));
+        assert!(!retry_wake_without_vrr(true, false, false, false));
+        assert!(!retry_wake_without_vrr(false, true, false, false));
+        assert!(!retry_wake_without_vrr(true, true, true, false));
+        assert!(!retry_wake_without_vrr(true, true, false, true));
     }
 
     #[test]
