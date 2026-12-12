@@ -425,17 +425,20 @@ In addition to the [HDR requirements](#hdr), LLDV needs all of the following.
 
 - An HDMI-A connection to a display whose Dolby Vision v2 EDID block advertises HDMI low latency and 10-bit or 12-bit RGB 4:4:4.
 - A 10-bit composition framebuffer, even for a 12-bit link request.
-- All three NVIDIA connector properties. `NV_HDMI_VSIF_METADATA` carries a vendor-specific InfoFrame (VSIF) in place of HDR10 metadata.
-  `NV_CONNECTOR_COLOR_FORMAT` must offer `RGB` and `NV_CONNECTOR_OUTPUT_BPC` must offer the selected depth (`10` or `12`).
+- The `NV_HDMI_VSIF_METADATA` connector property, which carries a vendor-specific InfoFrame (VSIF) in place of HDR10 metadata.
 
-Niri requests RGB 4:4:4 at exactly 10 bpc when advertised, or 12 bpc on a display that only advertises 12-bit 4:4:4.
-The separate [`max-bpc`](#max-bpc) limit is optional. When present, niri raises it as needed, provided the connector's range allows the requested depth.
+If a requirement is missing, niri tries HDR10. Otherwise it requests RGB 4:4:4 at 10 bpc when advertised, or 12 bpc on a display that only advertises 12-bit 4:4:4.
+Niri uses `NV_CONNECTOR_COLOR_FORMAT` and `NV_CONNECTOR_OUTPUT_BPC` for this explicit request.
+If either property is unavailable or DRM rejects the request, niri retries LLDV with the same Dolby Vision InfoFrame and leaves the HDMI format and depth to the driver.
+The driver settings may differ from what the display advertises for Dolby Vision.
+If this attempt also fails, niri tries HDR10. If HDR10 fails too, the last accepted state remains in effect.
+
+The separate [`max-bpc`](#max-bpc) limit is optional. When present, niri raises it as needed for both LLDV attempts, provided the connector's range allows the requested depth.
 Switching back to HDR10 or SDR clears the Dolby Vision InfoFrame and restores the original HDMI format and depth settings.
 Changing only `signal` preserves the Wayland output and its layer surfaces.
 
-If a requirement is missing or DRM rejects LLDV, niri tries HDR10. If that also fails, the last accepted state remains in effect.
-After a rejection, niri retries LLDV when `hdr` or `max-bpc` changes or the output is recreated.
-Temporary failures such as a busy DRM device or a VT switch don't disable LLDV.
+After a rejection, niri retries the explicit request when the display mode, `hdr` or `max-bpc` changes or the output is recreated.
+Temporary failures such as a busy DRM device or a VT switch defer the current attempt.
 
 When LLDV and [linear blending](#linear-blending) are both active, niri uses the Dolby Vision EDID primaries and the target peak to limit the gamut just before PQ encoding.
 It leaves colors inside the target unchanged and moves colors outside it toward gray at the same luminance. The output stays in BT.2020.
@@ -473,6 +476,7 @@ Check **HDR fallback** for the reason when available. In `auto` mode, SDR is exp
 
 For the [HDMI example](#low-latency-dolby-vision), check that the committed signal is **LLDV (experimental)** and both GPU linear blending lines say **yes**.
 This confirms linear composition, not whether the EDID primaries are valid.
+**Committed HDMI request** shows the requested RGB format and depth or `automatic` if niri left both to the driver.
 
 In JSON, `hdr_enabled` reports the current DRM state. `hdr_signal` is `hdr10` or `ll-dv` and is omitted for SDR or an unknown signal.
 When available, `hdr_details` includes the following fields.
@@ -486,8 +490,10 @@ When available, `hdr_details` includes the following fields.
 | `reference_luminance`, `target_peak_luminance`       | The committed SDR white and tone mapping target in cd/m²      |
 | `edid_peak_luminance`, `dolby_vision_peak_luminance` | The peaks advertised by the two EDID blocks                   |
 | `hdmi_requested_format`, `hdmi_requested_bpc`        | The exact HDMI request accepted by DRM                        |
+| `hdmi_link_mode`                                     | `explicit` or `automatic` for a committed LLDV signal         |
 
-The actual HDMI wire format and bit depth remain unknown. See [Rendering Status](./IPC.md#rendering-status) for per-frame diagnostics.
+In `automatic` mode, `hdmi_requested_format` and `hdmi_requested_bpc` are `null`.
+The actual HDMI wire format and bit depth remain unknown in both modes. See [Rendering Status](./IPC.md#rendering-status) for per-frame diagnostics.
 
 Screenshots and screencasts default to SDR with tone mapping.
 For HDR capture, see [`screenshot-screen-hdr`](./Configuration:-Key-Bindings.md#screenshot-screen-hdr) and [HDR screencasts](./Screencasting.md#hdr-screencasts).

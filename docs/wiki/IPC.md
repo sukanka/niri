@@ -34,6 +34,13 @@ For [HDR outputs](./Configuration:-Outputs.md#checking-hdr-output), `hdr_details
 
 The two can differ during a config change or after a fallback to PQ blending. A `false` value for `linear_blending_active` alone doesn't mean the GPU lacks FP16 support.
 
+For a committed [LLDV signal](./Configuration:-Outputs.md#low-latency-dolby-vision), `hdr_details.hdmi_link_mode` reports how niri requested the HDMI link.
+
+- `explicit` means niri requested `hdmi_requested_format` and `hdmi_requested_bpc` through the NVIDIA connector properties.
+- `automatic` means niri sent the Dolby Vision InfoFrame and left format and depth to the driver. Both request fields are `null`.
+
+Neither mode measures the physical HDMI format or bit depth.
+
 Older JSON clients can ignore the new fields. When reading older replies, treat missing fields or a missing `hdr_details` object as unknown, not `false`.
 
 ### Event Stream
