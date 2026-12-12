@@ -756,28 +756,16 @@ pub fn mat3_uniform(name: &str, mat: Mat3) -> Uniform<'_> {
 
 #[cfg(test)]
 mod tests {
-    use smithay::backend::vulkan::version::Version;
-    use smithay::backend::vulkan::{Instance, PhysicalDevice};
-
     use super::*;
+    use crate::tests::gpu;
 
     #[test]
     fn vulkan_shaders_compile() {
-        // Requires a Vulkan 1.3 device; skip silently when unavailable.
-        let Ok(instance) = Instance::new(Version::VERSION_1_3, None) else {
-            return;
-        };
-        let Ok(devices) = PhysicalDevice::enumerate(&instance) else {
-            return;
-        };
-        let Some(mut renderer) = devices
-            .into_iter()
-            .find_map(|phd| smithay::backend::renderer::vulkan::VulkanRenderer::new(&phd).ok())
-        else {
+        let Some(mut renderer) = gpu::vulkan_renderer() else {
             return;
         };
 
-        let shaders = Shaders::compile_vulkan(&mut renderer);
+        let shaders = Shaders::get(&mut renderer).unwrap();
         assert!(
             shaders.border.is_some(),
             "vulkan border shader failed to compile"

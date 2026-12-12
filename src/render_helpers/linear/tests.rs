@@ -728,14 +728,18 @@ fn linear_blending_cross_gpu() -> anyhow::Result<()> {
     ensure!(source != target, "two distinct GPUs are required");
     let format = Fourcc::Abgr2101010;
     let mut allocator = GbmAllocator::new(b.clone(), GbmBufferFlags::RENDERING);
-    for mut gpus in [
-        TtyGpuManager::Gles(GpuManager::new(GlesApi::default())?),
-        TtyGpuManager::Vulkan(GpuManager::new(VulkanApi::default())?),
-    ] {
+    for vulkan in [false, true] {
+        let init_guard = vulkan.then(gpu::lock_vulkan_init);
+        let mut gpus = if vulkan {
+            TtyGpuManager::Vulkan(GpuManager::new(VulkanApi::default())?)
+        } else {
+            TtyGpuManager::Gles(GpuManager::new(GlesApi::default())?)
+        };
         gpus.add_node(source, a.clone())?;
         gpus.add_node(target, b.clone())?;
-        let backend = if gpus.is_vulkan() { "Vulkan" } else { "GLES" };
+        let backend = if vulkan { "Vulkan" } else { "GLES" };
         let mut renderer = gpus.renderer(&source, &target, format)?;
+        drop(init_guard);
         if let Some(gles) = renderer.as_gles_renderer() {
             resources::init(gles);
             shaders::init(gles);

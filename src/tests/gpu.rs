@@ -17,6 +17,7 @@
 //! failures, which is what CI should do once a driver is known to be installed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::Context as _;
 use smithay::backend::allocator::Fourcc;
@@ -107,11 +108,20 @@ fn try_gles_renderer() -> anyhow::Result<GlesRenderer> {
     Ok(renderer)
 }
 
+/// NVIDIA's ICD can race during concurrent Vulkan instance creation and extension enumeration.
+pub fn lock_vulkan_init() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// Creates a Vulkan renderer on the first device that can be initialized, set up like the TTY
 /// backend does.
 pub fn vulkan_renderer() -> Option<VulkanRenderer> {
     match try_vulkan_renderer() {
-        Ok(renderer) => Some(renderer),
+        Ok(mut renderer) => {
+            shaders::init_vulkan(&mut renderer);
+            Some(renderer)
+        }
         Err(err) => {
             skip("the Vulkan renderer", &err);
             None
@@ -121,6 +131,7 @@ pub fn vulkan_renderer() -> Option<VulkanRenderer> {
 
 fn try_vulkan_renderer() -> anyhow::Result<VulkanRenderer> {
     init_logging();
+    let _guard = lock_vulkan_init();
 
     let instance =
         Instance::new(Version::VERSION_1_3, None).context("error creating Vulkan instance")?;
@@ -130,10 +141,7 @@ fn try_vulkan_renderer() -> anyhow::Result<VulkanRenderer> {
     let mut last_err = None;
     for phd in devices {
         match VulkanRenderer::new(&phd) {
-            Ok(mut renderer) => {
-                shaders::init_vulkan(&mut renderer);
-                return Ok(renderer);
-            }
+            Ok(renderer) => return Ok(renderer),
             Err(err) => last_err = Some(err),
         }
     }
