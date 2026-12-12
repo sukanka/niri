@@ -2539,9 +2539,12 @@ impl Tty {
                 |path| path.to_string_lossy().into_owned(),
             )
         };
-        // Diagnostics describe the last committed connector state. The pending state can
-        // still fail its atomic test/commit and must not be reported as an active signal.
-        let current_color_state = surface.map(|surface| surface.compositor.current_color_state());
+        let last_frame = surface.and_then(|surface| surface.last_frame_status);
+        // A newly created surface can inherit connector properties from a previous session.
+        // Only report them once we have submitted a frame on this surface.
+        let current_color_state = surface
+            .zip(last_frame)
+            .map(|(surface, _)| surface.compositor.current_color_state());
 
         niri_ipc::OutputRenderStatus {
             name: output.name(),
@@ -2550,14 +2553,35 @@ impl Tty {
             cross_gpu_composition: device
                 .and_then(|device| device.render_node)
                 .map(|output_node| render_node != output_node),
-            vrr_enabled: surface
-                .and_then(|surface| surface.last_frame_status)
-                .and_then(|frame| frame.vrr_enabled),
+            vrr_enabled: last_frame.and_then(|frame| frame.vrr_enabled),
             hdr_enabled: current_color_state.map(is_hdr_color_state),
             hdr_signal: current_color_state.and_then(connector_hdr_signal),
-            last_frame: surface
-                .and_then(|surface| surface.last_frame_status)
-                .map(FrameRenderStatus::to_ipc),
+            hdr_details: surface.map(|surface| {
+                let config = self.config.borrow();
+                let requested = config
+                    .outputs
+                    .find(&surface.name)
+                    .and_then(|o| o.hdr.as_ref());
+                HdrRenderStatus {
+                    current: current_color_state,
+                    transition_pending: surface.compositor.queued_frame().is_some()
+                        || surface.color_update_deferred
+                        || surface.retry_color_restore
+                        || surface.hdr_vsif_recovery.in_progress()
+                        || Some(surface.compositor.pending_color_state()) != current_color_state,
+                    format: surface.compositor.format(),
+                    edid: surface.edid_hdr,
+                    dolby_vision: surface.dolby_vision,
+                    hdr_supported: surface.hdr_supported,
+                    hdr10_rejected: surface.failed_color_state.and_then(connector_hdr_signal)
+                        == Some(niri_ipc::OutputHdrSignal::Hdr10),
+                    ll_dv_rejected: surface.ll_dv_rejected,
+                    vsif_supported: surface.vsif_recovery_supported,
+                    ll_dv_bpc: surface.ll_dv_bpc,
+                }
+                .to_ipc(requested, OutputColorState::committed_frame(output))
+            }),
+            last_frame: last_frame.map(FrameRenderStatus::to_ipc),
         }
     }
 
@@ -4813,6 +4837,94 @@ fn connector_hdr_signal(state: ConnectorColorState) -> Option<niri_ipc::OutputHd
     }
 }
 
+/// Inputs to render-status that can be inspected without a DRM device.
+struct HdrRenderStatus {
+    current: Option<ConnectorColorState>,
+    transition_pending: bool,
+    format: Fourcc,
+    edid: EdidHdrInfo,
+    dolby_vision: Option<DolbyVisionCapabilities>,
+    hdr_supported: bool,
+    hdr10_rejected: bool,
+    ll_dv_rejected: bool,
+    vsif_supported: bool,
+    ll_dv_bpc: Option<u32>,
+}
+
+impl HdrRenderStatus {
+    fn to_ipc(
+        &self,
+        requested: Option<&niri_config::output::Hdr>,
+        committed: Option<FrameColor>,
+    ) -> niri_ipc::OutputHdrDetails {
+        let pq_frame = self
+            .current
+            .and(committed)
+            .filter(|f| f.description.transfer == CmTransferFunction::St2084Pq);
+        let description = pq_frame.map(|f| f.description);
+        let link = self.current.and_then(|state| state.hdmi_link);
+        niri_ipc::OutputHdrDetails {
+            requested_signal: requested.map(|hdr| match hdr.signal {
+                HdrSignal::Hdr10 => niri_ipc::OutputHdrSignal::Hdr10,
+                HdrSignal::LowLatencyDolbyVision => {
+                    niri_ipc::OutputHdrSignal::LowLatencyDolbyVision
+                }
+            }),
+            linear_blending_requested: requested.map(|hdr| hdr.linear_blending),
+            linear_blending_active: pq_frame.map(|f| f.linear_blending),
+            framebuffer_format: self.format.to_string(),
+            reference_luminance: description.and_then(|d| d.luminances.map(|(_, _, r)| r)),
+            target_peak_luminance: description.and_then(|d| d.mastering_luminance.map(|(_, p)| p)),
+            edid_peak_luminance: Some(u32::from(self.edid.max_luminance)).filter(|p| *p > 0),
+            dolby_vision_peak_luminance: self
+                .dolby_vision
+                .map(|dv| dv.target_max_luminance)
+                .filter(|p| (1.0..=10_000.0).contains(p))
+                .map(|p| p.round() as u32),
+            hdmi_requested_bpc: link.map(|link| link.bpc),
+            hdmi_requested_format: link.map(|link| match link.format {
+                HdmiColorFormat::Rgb => "RGB 4:4:4".to_owned(),
+            }),
+            fallback_reason: requested
+                .and_then(|hdr| self.fallback_reason(hdr))
+                .map(str::to_owned),
+        }
+    }
+
+    fn fallback_reason(&self, requested: &niri_config::output::Hdr) -> Option<&'static str> {
+        use niri_ipc::OutputHdrSignal;
+
+        // Queued changes and VSIF recovery can temporarily leave a different signal active.
+        if self.transition_pending {
+            return None;
+        }
+        match (requested.signal, connector_hdr_signal(self.current?)) {
+            // SDR is the normal idle state in auto mode.
+            (_, None) if requested.mode == HdrMode::Auto => None,
+            (_, None) if !self.hdr_supported => Some("PQ or DRM HDR properties unavailable"),
+            (_, None) | (HdrSignal::Hdr10, Some(OutputHdrSignal::LowLatencyDolbyVision))
+                if self.hdr10_rejected =>
+            {
+                Some("DRM rejected HDR10")
+            }
+            (HdrSignal::LowLatencyDolbyVision, Some(OutputHdrSignal::Hdr10)) => {
+                if self.ll_dv_rejected {
+                    Some("DRM rejected the LLDV signal or HDMI link settings")
+                } else if !self.vsif_supported {
+                    Some("HDMI VSIF property unavailable")
+                } else if !HDR_TEN_BIT_COLOR_FORMATS.contains(&self.format) {
+                    Some("LLDV requires a 10-bit framebuffer")
+                } else if self.ll_dv_bpc.is_none() {
+                    Some("No compatible Dolby Vision low-latency HDMI 4:4:4 depth")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 fn temporary_drm_access_error(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -5940,6 +6052,181 @@ mod tests {
                 ConnectorColorState::default()
             );
         }
+    }
+
+    fn hdr_render_status() -> super::HdrRenderStatus {
+        super::HdrRenderStatus {
+            current: None,
+            transition_pending: false,
+            format: super::Fourcc::Xrgb2101010,
+            edid: EdidHdrInfo {
+                max_luminance: 800,
+                ..Default::default()
+            },
+            dolby_vision: Some(dv_v2()),
+            hdr_supported: true,
+            hdr10_rejected: false,
+            ll_dv_rejected: false,
+            vsif_supported: true,
+            ll_dv_bpc: Some(12),
+        }
+    }
+
+    #[test]
+    fn render_status_hdr_before_first_submission_and_on_sdr() {
+        use niri_config::output::{Hdr, HdrMode, HdrSignal};
+        use niri_ipc::OutputHdrSignal;
+
+        let mut status = hdr_render_status();
+        status.ll_dv_rejected = true;
+        let mut hdr = Hdr {
+            mode: HdrMode::On,
+            signal: HdrSignal::LowLatencyDolbyVision,
+            linear_blending: true,
+            ..Default::default()
+        };
+        let details = status.to_ipc(Some(&hdr), None);
+        assert_eq!(
+            details.requested_signal,
+            Some(OutputHdrSignal::LowLatencyDolbyVision)
+        );
+        assert_eq!(details.linear_blending_requested, Some(true));
+        assert_eq!(details.linear_blending_active, None);
+        assert_eq!(details.reference_luminance, None);
+        assert_eq!(details.target_peak_luminance, None);
+        assert_eq!(details.edid_peak_luminance, Some(800));
+        assert_eq!(details.dolby_vision_peak_luminance, Some(578));
+        assert_eq!(details.hdmi_requested_bpc, None);
+        assert_eq!(details.hdmi_requested_format, None);
+        assert_eq!(details.fallback_reason, None);
+
+        hdr.mode = HdrMode::Auto;
+        status.current = Some(Default::default());
+        let sdr = super::FrameColor {
+            description: ImageDescription::SRGB,
+            signal: None,
+            peak_override: None,
+            linear_blending: false,
+        };
+        let details = status.to_ipc(Some(&hdr), Some(sdr));
+        assert_eq!(details.linear_blending_active, None);
+        assert_eq!(details.reference_luminance, None);
+        assert_eq!(details.target_peak_luminance, None);
+        assert_eq!(details.fallback_reason, None);
+    }
+
+    #[test]
+    fn render_status_keeps_committed_pq_blending_and_link_across_config_changes() {
+        use niri_config::output::{Hdr, HdrSignal};
+
+        let mut status = hdr_render_status();
+        let mut frame = super::FrameColor {
+            description: ImageDescription {
+                transfer: super::CmTransferFunction::St2084Pq,
+                luminances: Some((0, 10_000, 203)),
+                mastering_luminance: Some((6, 1000)),
+                ..ImageDescription::SRGB
+            },
+            signal: Some(HdrSignal::LowLatencyDolbyVision),
+            peak_override: Some(1000.),
+            linear_blending: true,
+        };
+        let mut hdr = Hdr::default();
+        // A color snapshot alone cannot establish that this surface submitted a frame.
+        let details = status.to_ipc(Some(&hdr), Some(frame));
+        assert_eq!(details.linear_blending_active, None);
+        assert_eq!(details.reference_luminance, None);
+        assert_eq!(details.target_peak_luminance, None);
+
+        status.current = Some(hdr_connector_color_state(
+            Some(display_hdr_metadata(&status.edid)),
+            HdrSignal::LowLatencyDolbyVision,
+            Some(16),
+            Some(12),
+        ));
+        status.transition_pending = true;
+        let details = status.to_ipc(Some(&hdr), Some(frame));
+        assert_eq!(details.linear_blending_requested, Some(false));
+        assert_eq!(details.linear_blending_active, Some(true));
+        assert_eq!(details.reference_luminance, Some(203));
+        assert_eq!(details.target_peak_luminance, Some(1000));
+        assert_eq!(details.hdmi_requested_bpc, Some(12));
+        assert_eq!(details.hdmi_requested_format.as_deref(), Some("RGB 4:4:4"));
+        assert_eq!(details.fallback_reason, None);
+
+        let details = status.to_ipc(None, Some(frame));
+        assert_eq!(details.linear_blending_requested, None);
+        assert_eq!(details.linear_blending_active, Some(true));
+
+        hdr.linear_blending = true;
+        frame.linear_blending = false;
+        let details = status.to_ipc(Some(&hdr), Some(frame));
+        assert_eq!(details.linear_blending_requested, Some(true));
+        assert_eq!(details.linear_blending_active, Some(false));
+        assert_eq!(details.fallback_reason, None);
+    }
+
+    #[test]
+    fn render_status_hdr_fallback_requires_a_settled_signal_and_a_known_reason() {
+        use niri_config::output::{Hdr, HdrMode, HdrSignal};
+
+        let mut status = hdr_render_status();
+        let mut hdr = Hdr {
+            mode: HdrMode::On,
+            signal: HdrSignal::LowLatencyDolbyVision,
+            ..Default::default()
+        };
+        status.current = Some(hdr_connector_color_state(
+            Some(display_hdr_metadata(&status.edid)),
+            HdrSignal::Hdr10,
+            Some(12),
+            None,
+        ));
+        let details = status.to_ipc(Some(&hdr), None);
+        // A max bpc ceiling and sink capabilities alone cannot establish a link request.
+        assert_eq!(details.hdmi_requested_bpc, None);
+        assert_eq!(details.hdmi_requested_format, None);
+        assert_eq!(details.fallback_reason, None);
+
+        status.ll_dv_rejected = true;
+        status.transition_pending = true;
+        assert_eq!(status.fallback_reason(&hdr), None);
+        status.transition_pending = false;
+        assert_eq!(
+            status.fallback_reason(&hdr),
+            Some("DRM rejected the LLDV signal or HDMI link settings")
+        );
+        status.ll_dv_rejected = false;
+        status.ll_dv_bpc = None;
+        assert_eq!(
+            status.fallback_reason(&hdr),
+            Some("No compatible Dolby Vision low-latency HDMI 4:4:4 depth")
+        );
+        status.format = super::Fourcc::Xrgb8888;
+        assert_eq!(
+            status.fallback_reason(&hdr),
+            Some("LLDV requires a 10-bit framebuffer")
+        );
+        status.vsif_supported = false;
+        assert_eq!(
+            status.fallback_reason(&hdr),
+            Some("HDMI VSIF property unavailable")
+        );
+
+        hdr.signal = HdrSignal::Hdr10;
+        status.hdr10_rejected = true;
+        assert_eq!(status.fallback_reason(&hdr), None);
+        status.current = Some(Default::default());
+        status.transition_pending = true;
+        assert_eq!(status.fallback_reason(&hdr), None);
+        status.transition_pending = false;
+        assert_eq!(status.fallback_reason(&hdr), Some("DRM rejected HDR10"));
+        status.hdr_supported = false;
+        assert_eq!(
+            status.fallback_reason(&hdr),
+            Some("PQ or DRM HDR properties unavailable")
+        );
+        assert_eq!(status.to_ipc(None, None).fallback_reason, None);
     }
 
     #[test]

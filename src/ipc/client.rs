@@ -646,12 +646,68 @@ fn format_render_status(output: &OutputRenderStatus) -> String {
         yes_no_unknown(output.hdr_enabled)
     )
     .unwrap();
+    let signal_name = |signal| match signal {
+        niri_ipc::OutputHdrSignal::Hdr10 => "HDR10",
+        niri_ipc::OutputHdrSignal::LowLatencyDolbyVision => "LLDV (experimental)",
+    };
     if let Some(signal) = output.hdr_signal {
-        let signal = match signal {
-            niri_ipc::OutputHdrSignal::Hdr10 => "HDR10",
-            niri_ipc::OutputHdrSignal::LowLatencyDolbyVision => "LLDV (experimental)",
-        };
-        writeln!(text, "  HDR signal: {signal}").unwrap();
+        writeln!(text, "  Committed HDR signal: {}", signal_name(signal)).unwrap();
+    }
+    if let Some(details) = &output.hdr_details {
+        if let Some(signal) = details.requested_signal {
+            writeln!(text, "  Requested HDR signal: {}", signal_name(signal)).unwrap();
+        }
+        if let Some(reason) = &details.fallback_reason {
+            writeln!(text, "  HDR fallback: {reason}").unwrap();
+        }
+        if details.linear_blending_requested.is_some() || details.linear_blending_active.is_some() {
+            writeln!(
+                text,
+                "  GPU linear blending requested: {}",
+                yes_no_unknown(details.linear_blending_requested)
+            )
+            .unwrap();
+            writeln!(
+                text,
+                "  GPU linear blending active on last submitted frame: {}",
+                yes_no_unknown(details.linear_blending_active)
+            )
+            .unwrap();
+        }
+        writeln!(
+            text,
+            "  Composition framebuffer format: {}",
+            details.framebuffer_format
+        )
+        .unwrap();
+        for (label, value) in [
+            ("Reference", details.reference_luminance),
+            ("Target peak", details.target_peak_luminance),
+            ("EDID peak", details.edid_peak_luminance),
+            (
+                "Dolby Vision EDID peak",
+                details.dolby_vision_peak_luminance,
+            ),
+        ] {
+            if let Some(value) = value {
+                writeln!(text, "  {label} luminance: {value} cd/m²").unwrap();
+            }
+        }
+        if details.hdmi_requested_format.is_some() || details.hdmi_requested_bpc.is_some() {
+            write!(text, "  Committed HDMI request:").unwrap();
+            if let Some(format) = &details.hdmi_requested_format {
+                write!(text, " {format}").unwrap();
+            }
+            if let Some(bpc) = details.hdmi_requested_bpc {
+                write!(text, " {bpc} bpc").unwrap();
+            }
+            writeln!(text).unwrap();
+            writeln!(
+                text,
+                "  Physical HDMI signal, format and bit depth: unknown"
+            )
+            .unwrap();
+        }
     }
 
     if let Some(frame) = &output.last_frame {
@@ -970,12 +1026,116 @@ mod tests {
             vrr_enabled: None,
             hdr_enabled: Some(true),
             hdr_signal: Some(niri_ipc::OutputHdrSignal::LowLatencyDolbyVision),
+            hdr_details: None,
             last_frame: None,
         };
-        assert!(format_render_status(&status).contains("HDR signal: LLDV (experimental)"));
+        assert!(format_render_status(&status).contains("Committed HDR signal: LLDV (experimental)"));
         status.hdr_signal = Some(niri_ipc::OutputHdrSignal::Hdr10);
-        assert!(format_render_status(&status).contains("HDR signal: HDR10"));
+        assert!(format_render_status(&status).contains("Committed HDR signal: HDR10"));
         assert!(!format_render_status(&status).contains("LLDV"));
+    }
+
+    #[test]
+    fn render_status_hdr_details_text() {
+        let status = OutputRenderStatus {
+            name: "HDMI-A-1".to_owned(),
+            render_node: None,
+            scanout_node: None,
+            cross_gpu_composition: None,
+            vrr_enabled: None,
+            hdr_enabled: Some(true),
+            hdr_signal: Some(niri_ipc::OutputHdrSignal::LowLatencyDolbyVision),
+            hdr_details: Some(niri_ipc::OutputHdrDetails {
+                requested_signal: Some(niri_ipc::OutputHdrSignal::LowLatencyDolbyVision),
+                linear_blending_requested: Some(true),
+                linear_blending_active: Some(false),
+                framebuffer_format: "Xrgb2101010".to_owned(),
+                reference_luminance: Some(203),
+                target_peak_luminance: Some(1000),
+                edid_peak_luminance: Some(800),
+                dolby_vision_peak_luminance: Some(1200),
+                hdmi_requested_bpc: Some(12),
+                hdmi_requested_format: Some("RGB 4:4:4".to_owned()),
+                fallback_reason: None,
+            }),
+            last_frame: Some(niri_ipc::OutputFrameStatus {
+                direct_scanout: false,
+                presentation_mode: Some(OutputPresentationMode::VSync),
+                scanout_failures: vec![],
+            }),
+        };
+        assert_snapshot!(format_render_status(&status), @r#"
+        Output "HDMI-A-1":
+          Render node: unknown
+          Scanout node: unknown
+          Cross-GPU composition topology: unknown
+          VRR on last submitted frame: unknown
+          HDR enabled: yes
+          Committed HDR signal: LLDV (experimental)
+          Requested HDR signal: LLDV (experimental)
+          GPU linear blending requested: yes
+          GPU linear blending active on last submitted frame: no
+          Composition framebuffer format: Xrgb2101010
+          Reference luminance: 203 cd/m²
+          Target peak luminance: 1000 cd/m²
+          EDID peak luminance: 800 cd/m²
+          Dolby Vision EDID peak luminance: 1200 cd/m²
+          Committed HDMI request: RGB 4:4:4 12 bpc
+          Physical HDMI signal, format and bit depth: unknown
+          Last submitted DRM frame:
+            Direct scanout: no
+            Submitted presentation mode: VSync (synchronized)
+            Element scanout failures: none reported
+        "#);
+    }
+
+    #[test]
+    fn render_status_hdr_request_before_submission() {
+        let status: OutputRenderStatus = serde_json::from_value(json!({
+            "name": "HDMI-A-1",
+            "hdr_details": {
+                "requested_signal": "ll-dv",
+                "linear_blending_requested": true,
+                "framebuffer_format": "Xrgb2101010"
+            }
+        }))
+        .unwrap();
+        assert_snapshot!(format_render_status(&status), @r#"
+        Output "HDMI-A-1":
+          Render node: unknown
+          Scanout node: unknown
+          Cross-GPU composition topology: unknown
+          VRR on last submitted frame: unknown
+          HDR enabled: unknown
+          Requested HDR signal: LLDV (experimental)
+          GPU linear blending requested: yes
+          GPU linear blending active on last submitted frame: unknown
+          Composition framebuffer format: Xrgb2101010
+          Last submitted DRM frame: unknown (no submission or unavailable on this backend)
+        "#);
+    }
+
+    #[test]
+    fn render_status_legacy_hdr_details_only_report_explicit_fallback() {
+        let mut status: OutputRenderStatus = serde_json::from_value(json!({
+            "name": "HDMI-A-1",
+            "hdr_enabled": true,
+            "hdr_signal": "hdr10",
+            "hdr_details": {
+                "requested_signal": "ll-dv",
+                "framebuffer_format": "Xrgb2101010"
+            }
+        }))
+        .unwrap();
+        let text = format_render_status(&status);
+        assert!(text.contains("Committed HDR signal: HDR10"));
+        assert!(text.contains("Requested HDR signal: LLDV (experimental)"));
+        assert!(!text.contains("HDR fallback"));
+        assert!(!text.contains("linear blending"));
+        assert!(!text.contains("HDMI request"));
+
+        status.hdr_details.as_mut().unwrap().fallback_reason = Some("Driver rejected LLDV".into());
+        assert!(format_render_status(&status).contains("HDR fallback: Driver rejected LLDV"));
     }
 
     #[test]
@@ -988,6 +1148,7 @@ mod tests {
             vrr_enabled: None,
             hdr_enabled: None,
             hdr_signal: None,
+            hdr_details: None,
             last_frame: None,
         };
         assert_snapshot!(format_render_status(&status), @r#"
@@ -1011,6 +1172,7 @@ mod tests {
             vrr_enabled: Some(true),
             hdr_enabled: Some(false),
             hdr_signal: None,
+            hdr_details: None,
             last_frame: Some(niri_ipc::OutputFrameStatus {
                 direct_scanout: false,
                 presentation_mode: Some(OutputPresentationMode::Async),

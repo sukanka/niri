@@ -1290,14 +1290,17 @@ pub struct OutputRenderStatus {
     /// `None` before a successful submission or when the backend cannot report it. This may
     /// precede a configuration change, unlike the current HDR state below.
     pub vrr_enabled: Option<bool>,
-    /// Whether HDR output is currently enabled, if known.
+    /// Whether HDR is enabled on the connector, once a frame has been submitted.
     pub hdr_enabled: Option<bool>,
     /// HDR signalling in the currently committed connector state.
     ///
-    /// `None` for SDR, unknown signal types, or backends without DRM state. This does not
-    /// report a requested configuration, nor certify the HDMI wire format or the image.
+    /// `None` before the first submission, for SDR, for unknown signal types, or on backends
+    /// without DRM state. See [`OutputHdrDetails`] for the configured signal and HDMI request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_signal: Option<OutputHdrSignal>,
+    /// Additional HDR diagnostics, when available from the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_details: Option<OutputHdrDetails>,
     /// The most recent frame successfully submitted to DRM.
     ///
     /// `None` before a successful submission or when the backend has no DRM frame state.
@@ -1315,6 +1318,44 @@ pub enum OutputHdrSignal {
     /// Experimental low-latency Dolby Vision vendor-specific signalling.
     #[serde(rename = "ll-dv")]
     LowLatencyDolbyVision,
+}
+
+/// HDR configuration, composition and display diagnostics for one output.
+///
+/// GPU blending and framebuffer precision describe composition. The HDMI request
+/// describes the connector settings accepted by DRM. The physical signal, pixel
+/// format and bit depth on the wire are unknown.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct OutputHdrDetails {
+    /// Signal requested by the configuration. See [`OutputRenderStatus::hdr_signal`] for
+    /// the committed signal.
+    pub requested_signal: Option<OutputHdrSignal>,
+    /// Whether the HDR configuration requests linear-light GPU blending.
+    /// `None` when HDR is unconfigured or the backend does not report this setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_blending_requested: Option<bool>,
+    /// Whether the last frame successfully submitted to DRM used linear-light GPU blending.
+    /// Only available for PQ frames. A value of `false` alone cannot diagnose GPU support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_blending_active: Option<bool>,
+    /// Format of the compositor's framebuffer, independent of direct scanout and HDMI encoding.
+    pub framebuffer_format: String,
+    /// Reference white for SDR content in the last submitted frame if it was PQ, in cd/m².
+    pub reference_luminance: Option<u32>,
+    /// Tone-mapping target of the last submitted frame if it was PQ, in cd/m².
+    pub target_peak_luminance: Option<u32>,
+    /// Peak luminance advertised in the display's HDR static metadata block, in cd/m².
+    pub edid_peak_luminance: Option<u32>,
+    /// Peak luminance advertised in the Dolby Vision EDID block, in cd/m².
+    pub dolby_vision_peak_luminance: Option<u32>,
+    /// Explicit HDMI link depth requested in the committed state, in bits per channel.
+    /// The DRM `max bpc` ceiling alone leaves this unset.
+    pub hdmi_requested_bpc: Option<u32>,
+    /// Pixel format requested in the committed HDMI state, if any.
+    pub hdmi_requested_format: Option<String>,
+    /// Known reason for a committed fallback. `None` while a transition is pending.
+    pub fallback_reason: Option<String>,
 }
 
 /// Diagnostics for a frame successfully submitted to DRM.
@@ -2277,6 +2318,7 @@ mod tests {
         assert_eq!(outputs[0].cross_gpu_composition, None);
         assert_eq!(outputs[0].vrr_enabled, None);
         assert_eq!(outputs[0].hdr_signal, None);
+        assert_eq!(outputs[0].hdr_details, None);
         assert_eq!(outputs[0].last_frame, None);
         assert_eq!(serde_json::to_value(response).unwrap(), wire);
     }
@@ -2295,13 +2337,83 @@ mod tests {
                 vrr_enabled: None,
                 hdr_enabled: Some(true),
                 hdr_signal: Some(signal),
+                hdr_details: None,
                 last_frame: None,
             };
             let wire = serde_json::to_value(&status).unwrap();
             assert_eq!(wire["hdr_signal"], name);
+            assert!(wire.get("hdr_details").is_none());
             assert_eq!(
                 serde_json::from_value::<OutputRenderStatus>(wire).unwrap(),
                 status
+            );
+        }
+    }
+
+    #[test]
+    fn render_status_hdr_details_roundtrip() {
+        let wire = serde_json::json!({
+            "name": "HDMI-A-1",
+            "render_node": null,
+            "scanout_node": null,
+            "cross_gpu_composition": null,
+            "vrr_enabled": null,
+            "hdr_enabled": true,
+            "hdr_signal": "hdr10",
+            "hdr_details": {
+                "requested_signal": "ll-dv",
+                "framebuffer_format": "Xrgb2101010",
+                "reference_luminance": 203,
+                "target_peak_luminance": 1000,
+                "edid_peak_luminance": 800,
+                "dolby_vision_peak_luminance": 1200,
+                "hdmi_requested_bpc": 10,
+                "hdmi_requested_format": "RGB 4:4:4",
+                "fallback_reason": "Driver rejected LLDV"
+            },
+            "last_frame": null
+        });
+        let status: OutputRenderStatus = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(status.hdr_signal, Some(OutputHdrSignal::Hdr10));
+        let details = status.hdr_details.as_ref().unwrap();
+        assert_eq!(
+            details.requested_signal,
+            Some(OutputHdrSignal::LowLatencyDolbyVision)
+        );
+        assert_eq!(details.linear_blending_requested, None);
+        assert_eq!(details.linear_blending_active, None);
+        assert_eq!(serde_json::to_value(status).unwrap(), wire);
+    }
+
+    #[test]
+    fn render_status_linear_blending_fields_are_independent() {
+        for (requested, active) in [
+            (Some(true), None),
+            (Some(true), Some(false)),
+            (Some(false), Some(true)),
+            (None, Some(false)),
+        ] {
+            let wire = serde_json::json!({
+                "framebuffer_format": "Xrgb2101010",
+                "linear_blending_requested": requested,
+                "linear_blending_active": active,
+            });
+            let details: OutputHdrDetails = serde_json::from_value(wire).unwrap();
+            assert_eq!(details.linear_blending_requested, requested);
+            assert_eq!(details.linear_blending_active, active);
+
+            let encoded = serde_json::to_value(&details).unwrap();
+            assert_eq!(
+                encoded.get("linear_blending_requested"),
+                requested.map(serde_json::Value::Bool).as_ref()
+            );
+            assert_eq!(
+                encoded.get("linear_blending_active"),
+                active.map(serde_json::Value::Bool).as_ref()
+            );
+            assert_eq!(
+                serde_json::from_value::<OutputHdrDetails>(encoded).unwrap(),
+                details
             );
         }
     }
@@ -2317,6 +2429,7 @@ mod tests {
                 vrr_enabled: Some(true),
                 hdr_enabled: Some(false),
                 hdr_signal: None,
+                hdr_details: None,
                 last_frame: Some(OutputFrameStatus {
                     direct_scanout: false,
                     presentation_mode: Some(mode),

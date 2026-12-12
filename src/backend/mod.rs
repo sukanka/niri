@@ -303,6 +303,7 @@ impl Backend {
                     vrr_enabled: None,
                     hdr_enabled: None,
                     hdr_signal: None,
+                    hdr_details: None,
                     last_frame: None,
                 },
             })
