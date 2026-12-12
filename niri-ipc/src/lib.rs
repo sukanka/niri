@@ -1362,6 +1362,17 @@ pub enum OutputHdrSignal {
     LowLatencyDolbyVision,
 }
 
+/// HDMI link request for committed low-latency Dolby Vision signalling.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum OutputHdmiLinkMode {
+    /// Both `hdmi_requested_format` and `hdmi_requested_bpc` specify the exact request.
+    Explicit,
+    /// The driver chooses the link settings. Both request fields are unset.
+    Automatic,
+}
+
 /// HDR configuration, composition and display diagnostics for one output.
 ///
 /// GPU blending and framebuffer precision describe composition. The HDMI request
@@ -1391,6 +1402,9 @@ pub struct OutputHdrDetails {
     pub edid_peak_luminance: Option<u32>,
     /// Peak luminance advertised in the Dolby Vision EDID block, in cd/m².
     pub dolby_vision_peak_luminance: Option<u32>,
+    /// HDMI link mode, reported only for committed LLDV. Older replies omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdmi_link_mode: Option<OutputHdmiLinkMode>,
     /// Explicit HDMI link depth requested in the committed state, in bits per channel.
     /// The DRM `max bpc` ceiling alone leaves this unset.
     pub hdmi_requested_bpc: Option<u32>,
@@ -2424,7 +2438,33 @@ mod tests {
         );
         assert_eq!(details.linear_blending_requested, None);
         assert_eq!(details.linear_blending_active, None);
+        assert_eq!(details.hdmi_link_mode, None);
         assert_eq!(serde_json::to_value(status).unwrap(), wire);
+    }
+
+    #[test]
+    fn render_status_hdmi_link_mode_roundtrip() {
+        use OutputHdmiLinkMode::{Automatic, Explicit};
+
+        for (mode, name, bpc, format) in [
+            (Explicit, "explicit", Some(12), Some("RGB 4:4:4")),
+            (Automatic, "automatic", None, None),
+        ] {
+            let wire = serde_json::json!({
+                "framebuffer_format": "Xrgb2101010",
+                "hdmi_link_mode": name,
+                "hdmi_requested_bpc": bpc,
+                "hdmi_requested_format": format,
+            });
+            let details: OutputHdrDetails = serde_json::from_value(wire).unwrap();
+            assert_eq!(details.hdmi_link_mode, Some(mode));
+            assert_eq!(details.hdmi_requested_bpc, bpc);
+            assert_eq!(details.hdmi_requested_format.as_deref(), format);
+            assert_eq!(
+                serde_json::to_value(details).unwrap()["hdmi_link_mode"],
+                name
+            );
+        }
     }
 
     #[test]

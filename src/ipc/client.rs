@@ -688,13 +688,21 @@ fn format_render_status(output: &OutputRenderStatus) -> String {
                 writeln!(text, "  {label} luminance: {value} cd/m²").unwrap();
             }
         }
-        if details.hdmi_requested_format.is_some() || details.hdmi_requested_bpc.is_some() {
+        let automatic = details.hdmi_link_mode == Some(niri_ipc::OutputHdmiLinkMode::Automatic);
+        if automatic
+            || details.hdmi_requested_format.is_some()
+            || details.hdmi_requested_bpc.is_some()
+        {
             write!(text, "  Committed HDMI request:").unwrap();
-            if let Some(format) = &details.hdmi_requested_format {
-                write!(text, " {format}").unwrap();
-            }
-            if let Some(bpc) = details.hdmi_requested_bpc {
-                write!(text, " {bpc} bpc").unwrap();
+            if automatic {
+                write!(text, " automatic").unwrap();
+            } else {
+                if let Some(format) = &details.hdmi_requested_format {
+                    write!(text, " {format}").unwrap();
+                }
+                if let Some(bpc) = details.hdmi_requested_bpc {
+                    write!(text, " {bpc} bpc").unwrap();
+                }
             }
             writeln!(text).unwrap();
             writeln!(
@@ -1049,7 +1057,7 @@ mod tests {
 
     #[test]
     fn render_status_hdr_details_text() {
-        let status = OutputRenderStatus {
+        let mut status = OutputRenderStatus {
             name: "HDMI-A-1".to_owned(),
             render_node: None,
             scanout_node: None,
@@ -1066,6 +1074,7 @@ mod tests {
                 target_peak_luminance: Some(1000),
                 edid_peak_luminance: Some(800),
                 dolby_vision_peak_luminance: Some(1200),
+                hdmi_link_mode: Some(niri_ipc::OutputHdmiLinkMode::Explicit),
                 hdmi_requested_bpc: Some(12),
                 hdmi_requested_format: Some("RGB 4:4:4".to_owned()),
                 fallback_reason: None,
@@ -1076,7 +1085,8 @@ mod tests {
                 scanout_failures: vec![],
             }),
         };
-        assert_snapshot!(format_render_status(&status), @r#"
+        let explicit = format_render_status(&status);
+        assert_snapshot!(explicit, @r#"
         Output "HDMI-A-1":
           Render node: unknown
           Scanout node: unknown
@@ -1099,6 +1109,26 @@ mod tests {
             Submitted presentation mode: VSync (synchronized)
             Element scanout failures: none reported
         "#);
+
+        status.hdr_details.as_mut().unwrap().hdmi_link_mode = None;
+        assert_eq!(format_render_status(&status), explicit);
+    }
+
+    #[test]
+    fn render_status_automatic_hdmi_requires_reported_mode() {
+        let mut status: OutputRenderStatus = serde_json::from_value(json!({
+            "name": "HDMI-A-1",
+            "hdr_signal": "ll-dv",
+            "hdr_details": { "framebuffer_format": "Xrgb2101010" }
+        }))
+        .unwrap();
+        assert!(!format_render_status(&status).contains("HDMI request"));
+
+        status.hdr_details.as_mut().unwrap().hdmi_link_mode =
+            Some(niri_ipc::OutputHdmiLinkMode::Automatic);
+        let text = format_render_status(&status);
+        assert!(text.contains("  Committed HDMI request: automatic\n"));
+        assert!(text.contains("  Physical HDMI signal, format and bit depth: unknown\n"));
     }
 
     #[test]

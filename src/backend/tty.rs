@@ -4909,7 +4909,9 @@ impl HdrRenderStatus {
             .and(committed)
             .filter(|f| f.description.transfer == CmTransferFunction::St2084Pq);
         let description = pq_frame.map(|f| f.description);
-        let link = self.current.and_then(|state| state.hdmi_link);
+        // A queued retry may have a different link from the frame DRM accepted.
+        let ll_dv = self.current.filter(|state| is_ll_dv_state(*state));
+        let link = ll_dv.and_then(|state| state.hdmi_link);
         niri_ipc::OutputHdrDetails {
             requested_signal: requested.map(|hdr| match hdr.signal {
                 HdrSignal::Hdr10 => niri_ipc::OutputHdrSignal::Hdr10,
@@ -4928,6 +4930,10 @@ impl HdrRenderStatus {
                 .map(|dv| dv.target_max_luminance)
                 .filter(|p| (1.0..=10_000.0).contains(p))
                 .map(|p| p.round() as u32),
+            hdmi_link_mode: ll_dv.map(|state| match state.hdmi_link {
+                Some(_) => niri_ipc::OutputHdmiLinkMode::Explicit,
+                None => niri_ipc::OutputHdmiLinkMode::Automatic,
+            }),
             hdmi_requested_bpc: link.map(|link| link.bpc),
             hdmi_requested_format: link.map(|link| match link.format {
                 HdmiColorFormat::Rgb => "RGB 4:4:4".to_owned(),
@@ -6240,6 +6246,7 @@ mod tests {
         assert_eq!(details.target_peak_luminance, None);
         assert_eq!(details.edid_peak_luminance, Some(800));
         assert_eq!(details.dolby_vision_peak_luminance, Some(578));
+        assert_eq!(details.hdmi_link_mode, None);
         assert_eq!(details.hdmi_requested_bpc, None);
         assert_eq!(details.hdmi_requested_format, None);
         assert_eq!(details.fallback_reason, None);
@@ -6253,6 +6260,7 @@ mod tests {
             linear_blending: false,
         };
         let details = status.to_ipc(Some(&hdr), Some(sdr));
+        assert_eq!(details.hdmi_link_mode, None);
         assert_eq!(details.linear_blending_active, None);
         assert_eq!(details.reference_luminance, None);
         assert_eq!(details.target_peak_luminance, None);
@@ -6294,6 +6302,10 @@ mod tests {
         assert_eq!(details.linear_blending_active, Some(true));
         assert_eq!(details.reference_luminance, Some(203));
         assert_eq!(details.target_peak_luminance, Some(1000));
+        assert_eq!(
+            details.hdmi_link_mode,
+            Some(niri_ipc::OutputHdmiLinkMode::Explicit)
+        );
         assert_eq!(details.hdmi_requested_bpc, Some(12));
         assert_eq!(details.hdmi_requested_format.as_deref(), Some("RGB 4:4:4"));
         assert_eq!(details.fallback_reason, None);
@@ -6308,6 +6320,30 @@ mod tests {
         assert_eq!(details.linear_blending_requested, Some(true));
         assert_eq!(details.linear_blending_active, Some(false));
         assert_eq!(details.fallback_reason, None);
+    }
+
+    #[test]
+    fn render_status_automatic_ll_dv_never_infers_format_or_depth() {
+        use niri_config::output::{Hdr, HdrSignal};
+        use niri_ipc::OutputHdmiLinkMode;
+
+        let mut status = hdr_render_status();
+        let hdr = Hdr {
+            signal: HdrSignal::LowLatencyDolbyVision,
+            ..Default::default()
+        };
+        let metadata = display_hdr_metadata(&status.edid);
+        let explicit = hdr_connector_color_state(Some(metadata), hdr.signal, Some(10), Some(12));
+        let hdr10 = hdr_connector_color_state(Some(metadata), HdrSignal::Hdr10, Some(10), None);
+        status.current = Some(LldvAttempt::Automatic.target(explicit, hdr10));
+        for pending in [false, true] {
+            status.transition_pending = pending;
+            let details = status.to_ipc(Some(&hdr), None);
+            assert_eq!(details.hdmi_link_mode, Some(OutputHdmiLinkMode::Automatic));
+            assert_eq!(details.hdmi_requested_bpc, None);
+            assert_eq!(details.hdmi_requested_format, None);
+            assert_eq!(details.fallback_reason, None);
+        }
     }
 
     #[test]
@@ -6328,6 +6364,7 @@ mod tests {
         ));
         let details = status.to_ipc(Some(&hdr), None);
         // A max bpc ceiling and sink capabilities alone cannot establish a link request.
+        assert_eq!(details.hdmi_link_mode, None);
         assert_eq!(details.hdmi_requested_bpc, None);
         assert_eq!(details.hdmi_requested_format, None);
         assert_eq!(details.fallback_reason, None);
