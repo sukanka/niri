@@ -1,6 +1,7 @@
 //! Compare real Wayland surface draws against a double-precision BT.2100 reference.
 
 use glam::{DMat3, DVec3};
+use smithay::backend::renderer::TextureFilter;
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
     Primaries, RenderIntent, TransferFunction as Tf,
 };
@@ -10,6 +11,8 @@ use wayland_client::protocol::wl_shm::Format;
 use super::*;
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::tests::Fixture;
+
+const BT2020_Y: DVec3 = DVec3::new(0.2627, 0.6780, 0.0593);
 
 fn pq(nits: f64) -> f64 {
     let y = (nits.max(0.) / 10000.).powf(2610. / 16384.);
@@ -37,9 +40,23 @@ fn tone_map(rgb: DVec3, peak: f64, white: f64, target: f64) -> DVec3 {
     let mut color = ictcp * (lms * rgb).map(pq);
     let intensity = nits(color.x);
     let knee = (target * (peak + white) - peak * white) / peak.powi(2);
-    color.x = pq(intensity * (white + intensity * knee) / (white + intensity));
+    let mapped_intensity = intensity * (white + intensity * knee) / (white + intensity);
+    color.x = pq(mapped_intensity);
     let mapped = lms.inverse() * (ictcp.inverse() * color).map(|x| nits(x.max(0.)));
-    mapped.clamp(DVec3::ZERO, DVec3::splat(target))
+
+    // Intersect the ray from gray with each violated RGB plane independently.
+    let gray = mapped
+        .dot(BT2020_Y)
+        .min((mapped_intensity + target) / 2.)
+        .clamp(0., target);
+    let mut scale = 1_f64;
+    for channel in mapped.to_array() {
+        let bound = channel.clamp(0., target);
+        if channel != bound {
+            scale = scale.min((bound - gray) / (channel - gray));
+        }
+    }
+    DVec3::splat(gray).lerp(mapped, scale).max(DVec3::ZERO)
 }
 
 fn unpack(pixel: u32) -> DVec3 {
@@ -75,7 +92,7 @@ fn reference(
     let (white, target) = blend.unwrap_or((203., 203.));
     let (mut rgb, peak) = if tf == Tf::Hlg {
         let scene = matrix * signal.map(inverse_hlg);
-        let y = scene.dot(DVec3::new(0.2627, 0.6780, 0.0593));
+        let y = scene.dot(BT2020_Y);
         (scene * (1000. * y.powf(0.2)), Some(1000.))
     } else {
         let peak = max_cll
@@ -96,6 +113,23 @@ fn reference(
         rgb.map(|x| pq(x.min(10000.))) * alpha
     };
     (encoded, scene)
+}
+
+fn check_saturated_light(label: &str, i: usize, expected: DVec3, scene: DVec3, clipped: DVec3) {
+    // With high gain, projecting a bright primary onto the gamut boundary can
+    // amplify roundoff relative to a weak channel. Check linear luminance to
+    // 0.2% and each channel to one code in the final PQ10 signal.
+    let y = expected.dot(BT2020_Y);
+    let expected_pq = expected.map(pq);
+    for (path, rgb) in [("scene", scene), ("clipped", clipped)] {
+        let y_error = (rgb - expected).dot(BT2020_Y).abs();
+        let pq_error = (rgb.map(pq) - expected_pq).abs().max_element() * 1023.;
+        assert!(
+            y_error < y * 0.002 && pq_error < 1.,
+            "{label} {path} sample {i} got {rgb:?} nit, expected {expected:?} nit, \
+             Y error {y_error} nit, PQ10 error {pq_error}"
+        );
+    }
 }
 
 pub(super) fn read_half(pixel: &[u8]) -> DVec3 {
@@ -205,6 +239,20 @@ fn check_surface<R: NiriRenderer>(
     row.push(pack(DVec3::new(0.4, 0.65, 0.7), 2));
     // With 2x gain this PQ sample straddles 10,000 cd/m² in LMS.
     row.push(pack(DVec3::new(1., 0.91, 0.8), 3));
+    let saturated = row.len();
+    let bt2020_pq = tf == Tf::St2084Pq && primaries == Primaries::Bt2020;
+    if bt2020_pq {
+        // At 203/1000 nits channel clipping turns every red into (1000, 0, 0).
+        // At 1200/1000 even green's Y exceeds the peak. Magenta exercises the
+        // opposite face of the cube with negative green after the ICtCp round trip.
+        for (rgb, levels) in [
+            (DVec3::X, [7000., 8000., 9000., 10000.]),
+            (DVec3::new(0.2, 1., 0.1), [3500., 5000., 7500., 10000.]),
+            (DVec3::new(1., 0., 1.), [1000., 2000., 3000., 4000.]),
+        ] {
+            row.extend(levels.map(|n| pack((rgb * n).map(pq), 3)));
+        }
+    }
     let width = row.len() as i32;
     let mut f = Fixture::new();
     f.niri()
@@ -300,10 +348,36 @@ fn check_surface<R: NiriRenderer>(
                 let (limited, _) =
                     draw(renderer, &mut composition, &mut tracker, &mut output, &live);
                 assert_eq!(&limited[..6], &pixels[..6]);
+                // The display gamut can reduce chroma again, but it must keep
+                // the luminance of the already tone-mapped linear scene.
+                let scene = scene.as_ref().unwrap();
+                for i in saturated..row.len() {
+                    let before = scene[i].dot(BT2020_Y);
+                    let after = unpack(limited[i]).map(nits).dot(BT2020_Y);
+                    assert!(
+                        (after - before).abs() < before * 0.007,
+                        "display gamut changed sample {i} from {before} to {after} nit"
+                    );
+                }
             }
             let clipped = draw_clipped(renderer, &live[0], composition.color);
             let label =
                 format!("{tf:?} {primaries:?} MaxCLL={max_cll:?} {blend:?} linear={linear}");
+            let mapped_ramps = bt2020_pq && max_cll.is_some() && blend.is_some();
+            if mapped_ramps {
+                for ramp in pixels[saturated..].chunks(4) {
+                    let luminance = ramp
+                        .iter()
+                        .map(|&p| unpack(p).map(nits).dot(BT2020_Y))
+                        .collect::<Vec<_>>();
+                    assert!(
+                        luminance.windows(2).all(|y| y[0] < y[1]),
+                        "{label} saturated ramp lost detail: {luminance:?}"
+                    );
+                }
+            } else if bt2020_pq && max_cll.is_none() && blend == HDR {
+                assert_eq!(&pixels[saturated..], &row[saturated..], "{label}");
+            }
             for (i, &pixel) in row.iter().enumerate() {
                 let (encoded, light) = reference(tf, primaries, max_cll, pixel, blend, linear);
                 let actual = unpack(pixels[i]);
@@ -312,6 +386,11 @@ fn check_surface<R: NiriRenderer>(
                     (actual - encoded).abs().max_element() * 1023. < 2.,
                     "{label} sample {i} got {actual:?}, expected {encoded:?}"
                 );
+                if mapped_ramps && linear && i >= saturated {
+                    let scene = scene.as_ref().unwrap();
+                    check_saturated_light(&label, i, light, scene[i], clipped[i] * 100.);
+                    continue;
+                }
                 let expected = if scene.is_some() {
                     light / 100.
                 } else {
@@ -358,6 +437,10 @@ fn check_surface<R: NiriRenderer>(
 }
 
 fn check_pixels<R: NiriRenderer>(renderer: &mut R) {
+    // Each reference sample represents one texel. Even at 1:1, linear filtering
+    // can mix a trace of the last highlight into black before PQ encoding.
+    renderer.downscale_filter(TextureFilter::Nearest).unwrap();
+    renderer.upscale_filter(TextureFilter::Nearest).unwrap();
     for primaries in [Primaries::Bt2020, Primaries::Srgb] {
         check_surface(renderer, Tf::Hlg, primaries, None);
         check_surface(renderer, Tf::St2084Pq, primaries, Some(10000));
