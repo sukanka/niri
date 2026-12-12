@@ -166,6 +166,7 @@ struct FrameData {
     presentation_feedbacks: OutputPresentationFeedback,
     target_presentation_time: Duration,
     color_description: FrameColor,
+    color_key: ColorKey,
     render_status: FrameRenderStatus,
 }
 
@@ -426,10 +427,7 @@ struct Surface {
     ll_dv_primaries: Option<Chromaticities>,
     /// Explicit RGB link depth for LLDV on this connector and compositor format.
     ll_dv_bpc: Option<u32>,
-    /// Remember which LLDV requests failed until the mode or color configuration changes.
-    ll_dv_attempt: LldvAttempt,
-    /// Diagnostic for the explicit request that led to automatic LLDV on this mode.
-    ll_dv_link_failure: Option<String>,
+    color_retries: ColorRetries,
     /// NVIDIA's HDMI VSIF property permits a bounded neutral/clear recovery.
     vsif_recovery_supported: bool,
     hdr_vsif_recovery: HdrVsifRecovery,
@@ -450,9 +448,7 @@ struct Surface {
     /// [`wants_10bit_formats`]). The format list is fixed for the compositor's lifetime, so a
     /// config change that flips this recreates the output.
     wants_10bit_formats: bool,
-    /// The last color state we tried to stage and the driver rejected. Tracked so a rejected
-    /// state isn't re-tested every frame (each test is an atomic TEST_ONLY commit).
-    failed_color_state: Option<ConnectorColorState>,
+
     /// The blend space of the last rendered frame: `Some((reference luminance, peak
     /// luminance))` = HDR, `None` = SDR. Blend changes alter shader output without damaging
     /// anything, so a change forces a full redraw.
@@ -480,6 +476,30 @@ struct Surface {
     /// Plot name for the presentation misprediction plot.
     presentation_misprediction_plot_name: tracy_client::PlotName,
     sequence_delta_plot_name: tracy_client::PlotName,
+}
+
+impl Surface {
+    /// Select the retry history through Smithay's effective VRR state. A failed request
+    /// must leave the previous history active. A successful change needs a frame even
+    /// on an idle desktop, since use_vrr() may only have staged a DRM property.
+    fn update_vrr(&mut self, enabled: bool) -> bool {
+        let previous = self.compositor.vrr_enabled();
+        if enabled == previous {
+            return false;
+        }
+        if let Err(err) = self.compositor.use_vrr(enabled) {
+            warn!(
+                connector = self.name.connector,
+                enabled, "error updating VRR: {err:?}"
+            );
+            return false;
+        }
+        let changed = previous != self.compositor.vrr_enabled();
+        if changed && self.ll_dv_bpc.is_some() && self.color_config.0.is_some() {
+            self.last_blend = None;
+        }
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -940,17 +960,17 @@ impl Tty {
                         lease_state.resume::<State>();
                     }
 
-                    // Refresh the connectors.
+                    // Reset only surviving outputs. Newly discovered ones run their own
+                    // initial tests during the scan. Smithay may still hold an older frame.
+                    for surface in device.surfaces.values_mut() {
+                        surface.color_retries.reset();
+                        surface.hdr_vsif_recovery.config_changed();
+                    }
                     self.device_changed(node.dev_id(), niri, true);
 
                     // Apply pending gamma changes and restore our existing gamma.
                     let device = self.devices.get_mut(&node).unwrap();
                     for (crtc, surface) in device.surfaces.iter_mut() {
-                        // The connector color state (max bpc, HDR signalling) re-asserts itself
-                        // via the compositor's pending state on the next commit; give a rejected
-                        // state another chance after resume.
-                        surface.failed_color_state = None;
-
                         if let Some(ramp) = surface.pending_gamma_change.take() {
                             let ramp = ramp.as_deref();
                             let res = if let Some(gamma_props) = &mut surface.gamma_props {
@@ -2125,8 +2145,7 @@ impl Tty {
             dolby_vision,
             ll_dv_primaries: dolby_vision.and_then(|dv| target_primaries(dv.primaries)),
             ll_dv_bpc,
-            ll_dv_attempt: LldvAttempt::Explicit,
-            ll_dv_link_failure: None,
+            color_retries: ColorRetries::default(),
             vsif_recovery_supported,
             hdr_vsif_recovery: HdrVsifRecovery::default(),
             color_update_deferred: false,
@@ -2135,7 +2154,6 @@ impl Tty {
             edid_hdr,
             max_bpc_range,
             wants_10bit_formats,
-            failed_color_state: None,
             last_blend: None,
             composition: TtyComposition::default(),
             compositor,
@@ -2365,10 +2383,12 @@ impl Tty {
 
         // Only the queued frame can be newly committed here. The frame whose vblank
         // we're processing has already been accepted. Snapshot before Smithay dequeues it.
-        let queued_color = surface
-            .compositor
-            .queued_frame()
-            .map(|_| surface.compositor.pending_color_state());
+        let queued_color = surface.compositor.queued_frame().map(|frame| {
+            (
+                surface.compositor.pending_color_state(),
+                frame.user_data.color_key,
+            )
+        });
         match surface.compositor.frame_submitted() {
             Ok(FrameData {
                 presentation_feedbacks: mut feedback,
@@ -2411,8 +2431,18 @@ impl Tty {
             }
             Err(FrameError::EmptyFrame) => (),
             Err(err) => {
-                if let Some(attempted) = queued_color {
-                    recover_after_frame_error(surface, attempted, &err);
+                if let Some((attempted, key)) = queued_color {
+                    // A queued frame can predate a VRR change, config reload or VT switch.
+                    // Do not spend the new link's retry budget on its failure.
+                    if key != surface.color_retries.key(surface.compositor.vrr_enabled())
+                        && !surface.hdr_vsif_recovery.in_progress()
+                    {
+                        surface.color_update_deferred = true;
+                        surface.last_blend = None;
+                        restore_accepted_color_state(surface);
+                    } else {
+                        recover_after_frame_error(surface, attempted, &err);
+                    }
                 }
                 let err: SwapBuffersError = err.into();
                 warn!("error marking frame as submitted: {err:?}");
@@ -2580,10 +2610,13 @@ impl Tty {
                     .outputs
                     .find(&surface.name)
                     .and_then(|o| o.hdr.as_ref());
+                let vrr = surface.compositor.vrr_enabled();
+                let retry = surface.color_retries.current(vrr);
                 HdrRenderStatus {
                     current: current_color_state,
                     fullscreen_hdr_input: last_frame.and_then(|frame| frame.fullscreen_hdr_input),
                     transition_pending: surface.compositor.queued_frame().is_some()
+                        || last_frame.and_then(|frame| frame.vrr_enabled) != Some(vrr)
                         || surface.color_update_deferred
                         || surface.retry_color_restore
                         || surface.hdr_vsif_recovery.in_progress()
@@ -2592,10 +2625,10 @@ impl Tty {
                     edid: surface.edid_hdr,
                     dolby_vision: surface.dolby_vision,
                     hdr_supported: surface.hdr_supported,
-                    hdr10_rejected: surface.failed_color_state.and_then(connector_hdr_signal)
+                    hdr10_rejected: retry.failed_color_state.and_then(connector_hdr_signal)
                         == Some(niri_ipc::OutputHdrSignal::Hdr10),
-                    ll_dv_rejected: surface.ll_dv_attempt == LldvAttempt::Hdr10,
-                    ll_dv_link_failure: surface.ll_dv_link_failure.as_deref(),
+                    ll_dv_rejected: retry.ll_dv_attempt == LldvAttempt::Hdr10,
+                    ll_dv_link_failure: retry.ll_dv_link_failure.as_deref(),
                     vsif_supported: surface.vsif_recovery_supported,
                     ll_dv_bpc: surface.ll_dv_bpc,
                 }
@@ -3103,6 +3136,7 @@ impl Tty {
                     let data = FrameData {
                         presentation_feedbacks,
                         target_presentation_time,
+                        color_key: surface.color_retries.key(drm_compositor.vrr_enabled()),
                         render_status: FrameRenderStatus::new(
                             is_direct_scanout,
                             &res.states,
@@ -3489,7 +3523,9 @@ impl Tty {
                     warn!("error clearing drm surface: {err:?}");
                 } else {
                     surface.hdr_vsif_recovery.device_reset();
-                    surface.failed_color_state = None;
+                    surface.color_retries.reset();
+                    surface.last_frame_status = None;
+                    surface.last_blend = None;
                     surface.color_update_deferred = false;
                     surface.retry_color_restore = false;
                 }
@@ -3511,17 +3547,13 @@ impl Tty {
             for (&crtc, surface) in device.surfaces.iter_mut() {
                 let tty_state: &TtyOutputState = output.user_data().get().unwrap();
                 if tty_state.node == node && tty_state.crtc == crtc {
-                    let word = if enable_vrr { "enabling" } else { "disabling" };
-                    if let Err(err) = surface.compositor.use_vrr(enable_vrr) {
-                        warn!(
-                            "output {:?}: error {} VRR: {err:?}",
-                            surface.name.connector, word
-                        );
-                    }
+                    let changed = surface.update_vrr(enable_vrr);
                     output_state
                         .frame_clock
                         .set_vrr(surface.compositor.vrr_enabled());
-
+                    if changed {
+                        niri.queue_redraw(output);
+                    }
                     self.refresh_ipc_outputs(niri);
                     return;
                 }
@@ -3563,9 +3595,7 @@ impl Tty {
             connector = surface.name.connector,
             locked, enabled, "updating VRR for session lock"
         );
-        if let Err(err) = surface.compositor.use_vrr(enabled) {
-            warn!("error updating VRR for session lock: {err:?}");
-        }
+        surface.update_vrr(enabled);
         output_state
             .frame_clock
             .set_vrr(surface.compositor.vrr_enabled());
@@ -3740,9 +3770,7 @@ impl Tty {
                 let color_config = (config.hdr.clone(), config.max_bpc);
                 if change_mode || surface.color_config != color_config {
                     surface.color_config = color_config;
-                    surface.failed_color_state = None;
-                    surface.ll_dv_attempt = LldvAttempt::Explicit;
-                    surface.ll_dv_link_failure = None;
+                    surface.color_retries.reset();
                     surface.hdr_vsif_recovery.config_changed();
                 }
 
@@ -3769,14 +3797,8 @@ impl Tty {
                     continue;
                 }
 
-                if vrr_enabled != vrr {
-                    let word = if vrr { "enabling" } else { "disabling" };
-                    if let Err(err) = surface.compositor.use_vrr(vrr) {
-                        warn!(
-                            "output {:?}: error {} VRR: {err:?}",
-                            surface.name.connector, word
-                        );
-                    }
+                let vrr_changed = surface.update_vrr(vrr);
+                if vrr_changed {
                     output_state
                         .frame_clock
                         .set_vrr(surface.compositor.vrr_enabled());
@@ -3816,6 +3838,8 @@ impl Tty {
                         surface.compositor.vrr_enabled(),
                     );
                     niri.output_resized(&output);
+                } else if vrr_changed {
+                    niri.queue_redraw(&output);
                 }
             }
 
@@ -4817,10 +4841,54 @@ fn hdr_connector_color_state(
     }
 }
 
+/// On-demand and lock-screen VRR can flip often. Test each link configuration once
+/// per mode and device lifetime, without reusing failures from the other VRR state.
+#[derive(Debug, Default)]
+struct ColorRetries {
+    by_vrr: [ColorFailures; 2],
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+struct ColorFailures {
+    ll_dv_attempt: LldvAttempt,
+    ll_dv_link_failure: Option<String>,
+    failed_color_state: Option<ConnectorColorState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColorKey {
+    generation: u64,
+    vrr: bool,
+}
+
+impl ColorRetries {
+    fn key(&self, vrr: bool) -> ColorKey {
+        ColorKey {
+            generation: self.generation,
+            vrr,
+        }
+    }
+
+    fn current(&self, vrr: bool) -> &ColorFailures {
+        &self.by_vrr[usize::from(vrr)]
+    }
+
+    fn current_mut(&mut self, vrr: bool) -> &mut ColorFailures {
+        &mut self.by_vrr[usize::from(vrr)]
+    }
+
+    fn reset(&mut self) {
+        self.by_vrr = Default::default();
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
 /// The first two attempts use the same PQ pixels and Dolby VSIF. Only an explicit
 /// request overrides the connector's original HDMI format and depth in Smithay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum LldvAttempt {
+    #[default]
     Explicit,
     Automatic,
     Hdr10,
@@ -5172,19 +5240,22 @@ fn reject_color_state(
     stage: &str,
 ) {
     let current = surface.compositor.current_color_state();
+    let vrr = surface.compositor.vrr_enabled();
+    let retry = surface.color_retries.current_mut(vrr);
     if is_ll_dv_state(target) {
-        if let (LldvAttempt::Explicit, Some(link)) = (surface.ll_dv_attempt, target.hdmi_link) {
-            surface.ll_dv_link_failure = Some(link_failure_reason(link, stage, err));
+        if let (LldvAttempt::Explicit, Some(link)) = (retry.ll_dv_attempt, target.hdmi_link) {
+            retry.ll_dv_link_failure = Some(link_failure_reason(link, stage, err));
         }
-        surface.ll_dv_attempt.reject(target);
+        retry.ll_dv_attempt.reject(target);
         warn!(
             connector = surface.name.connector,
-            next = ?surface.ll_dv_attempt,
+            vrr,
+            next = ?retry.ll_dv_attempt,
             "LLDV request rejected, trying the next HDMI setting"
         );
     } else if surface.hdr_vsif_recovery.in_progress() {
         if let Some(failed) = surface.hdr_vsif_recovery.failed(target, current) {
-            surface.failed_color_state = Some(failed);
+            retry.failed_color_state = Some(failed);
             warn!(
                 connector = surface.name.connector,
                 "HDMI VSIF recovery failed, clearing the temporary signal with SDR"
@@ -5200,11 +5271,11 @@ fn reject_color_state(
             .hdr_vsif_recovery
             .begin(surface.vsif_recovery_supported, current, target)
     {
-        surface.failed_color_state = None;
+        retry.failed_color_state = None;
         warn!(connector = surface.name.connector,
             "HDR10 rejected with VSIF cleared, trying one neutral SDR frame to refresh the NVIDIA cache");
     } else {
-        surface.failed_color_state = Some(target);
+        retry.failed_color_state = Some(target);
     }
     surface.compositor.reset_buffers();
     surface.last_blend = None;
@@ -5227,14 +5298,16 @@ fn reconcile_connector_color_state(
     }
     // At most two LLDV tests, HDR10, then a neutral VSIF and its cleanup. Real
     // commits always remain in the frame path.
+    let vrr = surface.compositor.vrr_enabled();
     for _ in 0..5 {
         advance_vsif_recovery(surface);
-        let desired = surface.ll_dv_attempt.target(requested, hdr10_fallback);
+        let retry = surface.color_retries.current_mut(vrr);
+        let desired = retry.ll_dv_attempt.target(requested, hdr10_fallback);
         let Some(target) = surface.hdr_vsif_recovery.target(desired) else {
             return false;
         };
         let pending = surface.compositor.pending_color_state();
-        if !surface.hdr_vsif_recovery.in_progress() && surface.failed_color_state == Some(target) {
+        if !surface.hdr_vsif_recovery.in_progress() && retry.failed_color_state == Some(target) {
             // If even rollback failed, pending can still be the rejected target.
             return pending == rollback_color_state(surface);
         }
@@ -5253,7 +5326,7 @@ fn reconcile_connector_color_state(
         match surface.compositor.use_color_state(target) {
             Ok(()) => {
                 if !surface.hdr_vsif_recovery.clearing() {
-                    surface.failed_color_state = None;
+                    retry.failed_color_state = None;
                 }
                 surface.hdr_vsif_recovery.staged(target);
                 // A signal-only change can have identical blend luminances and no damage.
@@ -5342,7 +5415,7 @@ fn recover_after_frame_error(
         surface.compositor.surface().commit_pending(),
         queued,
         surface.hdr_vsif_recovery.in_progress(),
-        surface.ll_dv_attempt,
+        surface.color_retries.current(surface.compositor.vrr_enabled()).ll_dv_attempt,
         err,
     ) {
         ColorFrameFailure::Ignore => (),
@@ -5789,6 +5862,43 @@ mod tests {
             ),
             Ignore
         );
+    }
+
+    #[test]
+    fn ll_dv_retries_are_bounded_per_vrr_state_and_reset_together() {
+        use niri_config::output::HdrSignal;
+
+        let metadata = display_hdr_metadata(&EdidHdrInfo::default());
+        let dv = hdr_connector_color_state(Some(metadata), HdrSignal::LowLatencyDolbyVision, None, Some(12));
+        let hdr10 = hdr_connector_color_state(Some(metadata), HdrSignal::Hdr10, None, None);
+        let mut history = super::ColorRetries::default();
+        let queued = history.key(true);
+        let on = history.current_mut(true);
+        on.ll_dv_attempt.reject(dv);
+        on.ll_dv_link_failure = Some("link rejected".into());
+        assert_ne!(history.key(false), queued);
+        for _ in 0..100 {
+            let off = history.current(false);
+            assert_eq!(off.ll_dv_attempt.target(dv, hdr10), dv);
+            assert!(off.ll_dv_link_failure.is_none());
+            let on = history.current(true);
+            assert_eq!(on.ll_dv_attempt.target(dv, hdr10).hdmi_link, None);
+            assert_eq!(on.ll_dv_link_failure.as_deref(), Some("link rejected"));
+        }
+        let on = history.current_mut(true);
+        on.ll_dv_attempt.reject(on.ll_dv_attempt.target(dv, hdr10));
+        on.failed_color_state = Some(hdr10);
+        assert_eq!(history.current(true).ll_dv_attempt.target(dv, hdr10), hdr10);
+        assert_eq!(history.current(false).failed_color_state, None);
+        history.current_mut(false).ll_dv_attempt.reject(dv);
+        history.reset();
+        assert_ne!(queued, history.key(true));
+        for vrr in [false, true] {
+            let retry = history.current(vrr);
+            assert_eq!(retry.ll_dv_attempt.target(dv, hdr10), dv);
+            assert_eq!(retry.failed_color_state, None);
+            assert_eq!(retry.ll_dv_link_failure, None);
+        }
     }
 
     #[test]
