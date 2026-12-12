@@ -201,6 +201,20 @@ pub struct OutputDevice {
 pub struct CrtcInfo {
     id: OutputId,
     name: OutputName,
+    // Preserve the original identity even if a duplicate falls back to its connector name.
+    reported_name: String,
+    replacement_name: Option<OutputName>,
+}
+
+impl CrtcInfo {
+    fn new(name: OutputName) -> Self {
+        Self {
+            id: OutputId::next(),
+            reported_name: name.format_make_model_serial_or_connector(),
+            name,
+            replacement_name: None,
+        }
+    }
 }
 
 impl OutputDevice {
@@ -422,7 +436,6 @@ struct TtyOutputState {
 
 struct Surface {
     name: OutputName,
-    replacement_name: Option<OutputName>,
     compositor: GbmDrmCompositor,
     connector: connector::Handle,
     caps: ConnectorHdrCaps,
@@ -1456,9 +1469,7 @@ impl Tty {
                         name.format_make_model_serial(),
                     );
 
-                    // Assign an id to this crtc.
-                    let id = OutputId::next();
-                    added.push((crtc, CrtcInfo { id, name }));
+                    added.push((crtc, CrtcInfo::new(name)));
                 }
                 DrmScanEvent::Disconnected {
                     crtc: Some(crtc), ..
@@ -1588,9 +1599,8 @@ impl Tty {
     fn register_crtc(&mut self, node: DrmNode, crtc: crtc::Handle, mut info: CrtcInfo) {
         // Layout requires unique names, even for two monitors with identical EDIDs.
         let name = &mut info.name;
-        let formatted = name.format_make_model_serial_or_connector();
         for other in self.devices.values().flat_map(|d| d.known_crtcs.values()) {
-            if other.name.matches(&formatted) {
+            if other.name.matches(&info.reported_name) {
                 warn!(
                     connector = name.connector,
                     other = other.name.connector,
@@ -1739,6 +1749,7 @@ impl Tty {
         node: DrmNode,
         connector: connector::Info,
         crtc: crtc::Handle,
+        previous: Option<ConnectorHdrCaps>,
     ) -> anyhow::Result<()> {
         let connector_name = format_connector_name(&connector);
         debug!("connecting connector: {connector_name}");
@@ -1841,8 +1852,9 @@ impl Tty {
                 .create_surface(crtc, mode, &[connector.handle()])?,
         );
 
-        let caps =
-            ConnectorHdrCaps::probe(&device.drm, &surface, &connector, None).unwrap_or_default();
+        let caps = ConnectorHdrCaps::probe(&device.drm, &surface, &connector, previous.as_ref())
+            .or(previous)
+            .unwrap_or_default();
         let hdr_supported = caps.supported();
         let edid_hdr = caps.edid;
         let supports_bt2020 = caps.supports_bt2020;
@@ -2317,7 +2329,6 @@ impl Tty {
 
         let mut surface = Surface {
             name: output_name,
-            replacement_name: None,
             connector: connector.handle(),
             caps,
             ll_dv_primaries: dolby_vision.and_then(|dv| target_primaries(dv.primaries)),
@@ -3987,27 +3998,22 @@ impl Tty {
         // monitor gets its own output name, rules and Wayland physical properties.
         let mut replacements = Vec::new();
         for (&node, device) in &self.devices {
-            for (&crtc, surface) in &device.surfaces {
-                if let Some(name) = &surface.replacement_name {
+            for (&crtc, known) in &device.known_crtcs {
+                if let Some(name) = &known.replacement_name {
                     replacements.push((node, crtc, name.clone()));
                 }
             }
         }
         for (node, crtc, name) in replacements {
-            if self.disconnect_for_config(niri, node, crtc) {
+            if !self.devices[&node].surfaces.contains_key(&crtc)
+                || self.disconnect_for_config(niri, node, crtc)
+            {
                 self.devices
                     .get_mut(&node)
                     .unwrap()
                     .known_crtcs
                     .remove(&crtc);
-                self.register_crtc(
-                    node,
-                    crtc,
-                    CrtcInfo {
-                        id: OutputId::next(),
-                        name,
-                    },
-                );
+                self.register_crtc(node, crtc, CrtcInfo::new(name));
             }
         }
         let locked = niri.is_locked();
@@ -4021,7 +4027,11 @@ impl Tty {
 
         for (&node, device) in &mut self.devices {
             for (&crtc, surface) in device.surfaces.iter_mut() {
-                if surface.replacement_name.is_some() {
+                if device
+                    .known_crtcs
+                    .get(&crtc)
+                    .is_some_and(|info| info.replacement_name.is_some())
+                {
                     continue;
                 }
                 let config = self
@@ -4061,7 +4071,15 @@ impl Tty {
                         surface.name.connector
                     );
                     to_disconnect.push((node, crtc));
-                    to_connect.push((node, connector.clone(), crtc, surface.name.clone()));
+                    // A format-only rebuild keeps this physical sink. A legacy EDID
+                    // prefix must not erase a previously confirmed extension block.
+                    to_connect.push((
+                        node,
+                        connector.clone(),
+                        crtc,
+                        surface.name.clone(),
+                        Some(surface.caps.clone()),
+                    ));
                     continue;
                 }
 
@@ -4206,14 +4224,14 @@ impl Tty {
                     .unwrap_or_default();
 
                 if !(config.off || should_disable(&output_name.connector)) {
-                    to_connect.push((node, connector.clone(), crtc, output_name));
+                    to_connect.push((node, connector.clone(), crtc, output_name, None));
                 }
             }
         }
 
         for (node, crtc) in to_disconnect {
             if !self.disconnect_for_config(niri, node, crtc) {
-                to_connect.retain(|(n, _, c, _)| (*n, *c) != (node, crtc));
+                to_connect.retain(|(n, _, c, _, _)| (*n, *c) != (node, crtc));
             }
         }
 
@@ -4221,8 +4239,8 @@ impl Tty {
         // startup, when multiple connectors appear at once.
         to_connect.sort_unstable_by(|a, b| a.3.compare(&b.3));
 
-        for (node, connector, crtc, _name) in to_connect {
-            if let Err(err) = self.connector_connected(niri, node, connector, crtc) {
+        for (node, connector, crtc, _name, previous) in to_connect {
+            if let Err(err) = self.connector_connected(niri, node, connector, crtc, previous) {
                 warn!("error connecting connector: {err:?}");
             }
         }

@@ -21,7 +21,7 @@ struct SinkName {
     serial: Option<String>,
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct ConnectorHdrCaps {
     name: SinkName,
     // Manufacturer, product and serial from a checksummed base block. Never log the serial.
@@ -144,6 +144,15 @@ impl ConnectorHdrCaps {
     }
 }
 
+fn disabled_replacement(data: &[u8], known: &super::CrtcInfo) -> Option<super::OutputName> {
+    let caps = ConnectorHdrCaps::from_edid(data, None)?;
+    if caps.name == SinkName::default() {
+        return None;
+    }
+    let name = caps.replacement_name(&ConnectorHdrCaps::default(), &known.name.connector)?;
+    (name.format_make_model_serial_or_connector() != known.reported_name).then_some(name)
+}
+
 impl OutputDevice {
     /// A mode-list change is not required for a sink to advertise a different HDR target.
     /// Read properties on the live surface, without creating a second owner of its CRTC.
@@ -152,8 +161,33 @@ impl OutputDevice {
             return false;
         }
         let mut reconfigure = false;
+        // A monitor rule can leave a connected CRTC without a surface. Recheck its
+        // identity too, or a replacement can inherit the previous monitor's off rule.
+        for (connector, crtc) in self.drm_scanner.crtcs() {
+            if connector.state() != connector::State::Connected
+                || self.surfaces.contains_key(&crtc)
+                || self
+                    .non_desktop_connectors
+                    .contains(&(connector.handle(), crtc))
+            {
+                continue;
+            }
+            let Some(known) = self.known_crtcs.get_mut(&crtc) else {
+                continue;
+            };
+            let Ok(data) = get_edid_data(&self.drm, connector.handle()) else {
+                continue;
+            };
+            if let Some(name) = disabled_replacement(&data, known) {
+                known.replacement_name = Some(name);
+                reconfigure = true;
+            }
+        }
         for (&crtc, surface) in &mut self.surfaces {
-            reconfigure |= surface.replacement_name.is_some();
+            let Some(known) = self.known_crtcs.get_mut(&crtc) else {
+                continue;
+            };
+            reconfigure |= known.replacement_name.is_some();
             let Some(connector) = self.drm_scanner.connectors().get(&surface.connector) else {
                 continue;
             };
@@ -185,7 +219,7 @@ impl OutputDevice {
                 continue;
             };
             if let Some(name) = caps.replacement_name(&surface.caps, &surface.name.connector) {
-                surface.replacement_name = Some(name);
+                known.replacement_name = Some(name);
                 reconfigure = true;
             }
             reconfigure |= caps.supported() != surface.caps.supported();
@@ -214,7 +248,7 @@ impl OutputDevice {
         if let Some(token) = self.hdr_probe_timer.take() {
             niri.event_loop.remove(token);
         }
-        if !niri.monitors_active || self.surfaces.is_empty() {
+        if !niri.monitors_active || self.known_crtcs.is_empty() {
             return;
         }
         // Docks can return the old EDID or no EDID during link training. Coalesce
@@ -330,6 +364,25 @@ mod tests {
         data[255] ^= 1;
         let recovered = ConnectorHdrCaps::from_edid(&data, Some(&other)).unwrap();
         assert!(recovered.dolby_vision.is_some());
+    }
+
+    #[test]
+    fn disabled_output_can_leave_an_old_monitor_specific_off_rule() {
+        let mut known = super::super::CrtcInfo::new(super::super::OutputName {
+            connector: "HDMI-A-1".to_owned(),
+            make: Some("Old".into()),
+            model: None,
+            serial: None,
+        });
+        let data = display();
+        assert!(disabled_replacement(&[], &known).is_none());
+        assert!(disabled_replacement(&data[..128], &known).is_none());
+        let name = disabled_replacement(&data, &known).unwrap();
+        assert_eq!(name.connector, known.name.connector);
+        known = super::super::CrtcInfo::new(name);
+        assert!(disabled_replacement(&data, &known).is_none());
+        known.name.make = None;
+        assert!(disabled_replacement(&data, &known).is_none());
     }
 
     #[test]
