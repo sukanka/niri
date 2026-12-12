@@ -559,6 +559,32 @@ pub struct OutputState {
     pub blend_description: Option<ImageDescription>,
 }
 
+impl OutputState {
+    pub(crate) fn reset_after_clear(&mut self, event_loop: &LoopHandle<'static, State>) {
+        if let Some(token) = self.cursor_update_timer.take() {
+            event_loop.remove(token);
+        }
+        if let Some(token) = self.redraw_state.take_estimated_vblank() {
+            event_loop.remove(token);
+        }
+
+        // clear() discarded the outstanding frame. Keep any requested redraw, in particular
+        // one needed to finish locking the session while the monitors are off.
+        if let RedrawState::WaitingForVBlank { redraw_needed } = self.redraw_state {
+            self.redraw_state = if redraw_needed {
+                RedrawState::Queued
+            } else {
+                RedrawState::Idle
+            };
+        }
+
+        self.vblank_throttle.reset();
+        self.last_drm_sequence = None;
+        self.frame_clock =
+            FrameClock::new(self.frame_clock.refresh_interval(), self.frame_clock.vrr());
+    }
+}
+
 #[derive(Debug, Default)]
 pub enum RedrawState {
     /// The compositor is idle.
@@ -704,6 +730,16 @@ pub struct PendingMruCommit {
 }
 
 impl RedrawState {
+    pub(crate) fn take_estimated_vblank(&mut self) -> Option<RegistrationToken> {
+        let (next, token) = match *self {
+            Self::WaitingForEstimatedVBlank(token) => (Self::Idle, token),
+            Self::WaitingForEstimatedVBlankAndQueued(token) => (Self::Queued, token),
+            _ => return None,
+        };
+        *self = next;
+        Some(token)
+    }
+
     fn queue_redraw(self) -> Self {
         match self {
             RedrawState::Idle => RedrawState::Queued,
@@ -3841,19 +3877,9 @@ impl Niri {
         self.reposition_outputs(None);
         self.gamma_control_manager_state.output_removed(output);
 
-        let state = self.output_state.remove(output).unwrap();
-
-        if let Some(token) = state.cursor_update_timer {
-            self.event_loop.remove(token);
-        }
-
-        match state.redraw_state {
-            RedrawState::Idle => (),
-            RedrawState::Queued => (),
-            RedrawState::WaitingForVBlank { .. } => (),
-            RedrawState::WaitingForEstimatedVBlank(token) => self.event_loop.remove(token),
-            RedrawState::WaitingForEstimatedVBlankAndQueued(token) => self.event_loop.remove(token),
-        }
+        let mut state = self.output_state.remove(output).unwrap();
+        // The throttle callback addresses a CRTC that another output can reuse.
+        state.reset_after_clear(&self.event_loop);
 
         self.stop_casts_for_target(CastTarget::output(output));
         self.screencopy_state.remove_output(output);
@@ -3967,7 +3993,7 @@ impl Niri {
         }
 
         self.monitors_active = false;
-        backend.set_monitors_active(false);
+        backend.set_monitors_active(self, false);
     }
 
     pub fn activate_monitors(&mut self, backend: &mut Backend) {
@@ -3976,7 +4002,7 @@ impl Niri {
         }
 
         self.monitors_active = true;
-        backend.set_monitors_active(true);
+        backend.set_monitors_active(self, true);
 
         self.queue_redraw_all();
     }
@@ -5760,10 +5786,12 @@ impl Niri {
             };
         }
 
-        // Update the lock render state on successful render, or if monitors are inactive. When
-        // monitors are inactive on a TTY, they have no framebuffer attached, so no sensitive data
-        // from a last render will be visible.
-        if res != RenderResult::Skipped || !self.monitors_active {
+        // A failed TTY clear may have left the previous framebuffer visible on this output.
+        let blanked = !self.monitors_active
+            && backend
+                .tty_checked()
+                .is_none_or(|tty| tty.output_is_cleared(output));
+        if res != RenderResult::Skipped || blanked {
             state.lock_render_state = if is_locked {
                 LockRenderState::Locked
             } else {

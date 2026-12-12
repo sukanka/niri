@@ -412,9 +412,9 @@ impl Backend {
         }
     }
 
-    pub fn set_monitors_active(&mut self, active: bool) {
+    pub fn set_monitors_active(&mut self, niri: &mut Niri, active: bool) {
         match self {
-            Backend::Tty(tty) => tty.set_monitors_active(active),
+            Backend::Tty(tty) => tty.set_monitors_active(niri, active),
             Backend::Winit(_) => (),
             Backend::Headless(_) => (),
         }

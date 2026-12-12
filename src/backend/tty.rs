@@ -467,6 +467,8 @@ struct Surface {
     pending_gamma_change: Option<Option<Vec<u16>>>,
     /// Whether the unsupported post-blend encode offload was already logged.
     post_blend_unsupported_logged: bool,
+    /// Monotonic time of a successful clear, until the first new page flip.
+    cleared_at: Option<Duration>,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -1016,7 +1018,7 @@ impl Tty {
 
                 niri.notify_activity();
                 niri.monitors_active = true;
-                self.set_monitors_active(true);
+                self.set_monitors_active(niri, true);
                 niri.queue_redraw_all();
             }
         }
@@ -2124,9 +2126,12 @@ impl Tty {
 
         // Some buggy monitors replug upon powering off, so powering on here would prevent such
         // monitors from powering off. Therefore, we avoid unconditionally powering on.
+        let mut cleared_at = None;
         if !niri.monitors_active {
             if let Err(err) = compositor.clear() {
                 warn!("error clearing drm surface: {err:?}");
+            } else {
+                cleared_at = Some(get_monotonic_time());
             }
         }
 
@@ -2169,6 +2174,7 @@ impl Tty {
             gamma_props,
             pending_gamma_change: None,
             post_blend_unsupported_logged: false,
+            cleared_at,
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -2269,9 +2275,6 @@ impl Tty {
             return None;
         };
 
-        // Finish the Tracy frame, if any.
-        drop(surface.vblank_frame.take());
-
         let name = &surface.name.connector;
         trace!("vblank on {name} {meta:?}");
         span.emit_text(name);
@@ -2285,6 +2288,20 @@ impl Tty {
                 Duration::ZERO
             }
         };
+        // A flip discarded by clear() can still be in the DRM event queue, even after
+        // the first frame on wake has been submitted. Check the raw timestamp first.
+        if let Some(cleared_at) = surface.cleared_at {
+            if surface.compositor.pending_frame().is_none()
+                || (!presentation_time.is_zero() && presentation_time < cleared_at)
+            {
+                return None;
+            }
+            surface.cleared_at = None;
+        }
+
+        // Finish the Tracy frame, if any.
+        drop(surface.vblank_frame.take());
+
         let presentation_time = if niri.config.borrow().debug.emulate_zero_presentation_time {
             Duration::ZERO
         } else {
@@ -2500,30 +2517,21 @@ impl Tty {
         Some(output)
     }
 
-    fn on_estimated_vblank_timer(&self, niri: &mut Niri, output: Output) -> Output {
+    fn on_estimated_vblank_timer(&self, niri: &mut Niri, output: Output) -> Option<Output> {
         let span = tracy_client::span!("Tty::on_estimated_vblank_timer");
 
         let name = output.name();
         span.emit_text(&name);
 
-        let Some(output_state) = niri.output_state.get_mut(&output) else {
-            error!("missing output state for {name}");
-            return output;
-        };
+        let output_state = niri.output_state.get_mut(&output)?;
+        output_state.redraw_state.take_estimated_vblank()?;
 
         // We waited for the timer, now we can send frame callbacks again.
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
 
-        match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
-            RedrawState::Idle => unreachable!(),
-            RedrawState::Queued => unreachable!(),
-            RedrawState::WaitingForVBlank { .. } => unreachable!(),
-            RedrawState::WaitingForEstimatedVBlank(_) => (),
-            // The timer fired just in front of a redraw.
-            RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
-                output_state.redraw_state = RedrawState::Queued;
-                return output;
-            }
+        // The timer fired just in front of a redraw.
+        if matches!(output_state.redraw_state, RedrawState::Queued) {
+            return Some(output);
         }
 
         // A failed render returns Skipped, which clears a queued redraw in Niri::render.
@@ -2549,7 +2557,7 @@ impl Tty {
             niri.send_frame_callbacks(&output);
         }
 
-        output
+        Some(output)
     }
 
     pub fn seat_name(&self) -> String {
@@ -3520,7 +3528,18 @@ impl Tty {
             .map(|device| device.gbm.clone())
     }
 
-    pub fn set_monitors_active(&mut self, active: bool) {
+    pub(crate) fn output_is_cleared(&self, output: &Output) -> bool {
+        output
+            .user_data()
+            .get::<TtyOutputState>()
+            .and_then(|s| self.devices.get(&s.node)?.surfaces.get(&s.crtc))
+            .is_some_and(|surface| {
+                // A second power-off can race the first page flip after wake.
+                surface.cleared_at.is_some() && surface.compositor.pending_frame().is_none()
+            })
+    }
+
+    pub fn set_monitors_active(&mut self, niri: &mut Niri, active: bool) {
         // We only disable the CRTC here, this will also reset the
         // surface state so that the next call to `render_frame` will
         // always produce a new frame and `queue_frame` will change
@@ -3530,11 +3549,22 @@ impl Tty {
             return;
         }
 
-        for device in self.devices.values_mut() {
-            for surface in device.surfaces.values_mut() {
+        for (&node, device) in &mut self.devices {
+            for (&crtc, surface) in &mut device.surfaces {
                 if let Err(err) = surface.compositor.clear() {
                     warn!("error clearing drm surface: {err:?}");
                 } else {
+                    surface.cleared_at = Some(get_monotonic_time());
+                    drop(surface.vblank_frame.take());
+                    if let Some((_, state)) = niri.output_state.iter_mut().find(|(output, _)| {
+                        output
+                            .user_data()
+                            .get::<TtyOutputState>()
+                            .is_some_and(|s| s.node == node && s.crtc == crtc)
+                    }) {
+                        state.reset_after_clear(&niri.event_loop);
+                    }
+
                     surface.hdr_vsif_recovery.device_reset();
                     surface.color_retries.reset();
                     surface.last_frame_status = None;
@@ -4417,8 +4447,9 @@ fn queue_cursor_update_timer(niri: &mut Niri, output: &Output, deadline: Duratio
             move |_, _, state| {
                 if let Some(output) = weak.upgrade() {
                     if let Some(output_state) = state.niri.output_state.get_mut(&output) {
-                        output_state.cursor_update_timer = None;
-                        state.niri.queue_redraw(&output);
+                        if output_state.cursor_update_timer.take().is_some() {
+                            state.niri.queue_redraw(&output);
+                        }
                     }
                 }
                 TimeoutAction::Drop
@@ -4465,11 +4496,13 @@ fn queue_estimated_vblank_timer(
     let token = niri
         .event_loop
         .insert_source(timer, move |_, _, data| {
-            let output = data
+            if let Some(output) = data
                 .backend
                 .tty()
-                .on_estimated_vblank_timer(&mut data.niri, output.clone());
-            data.signal_fifo(&output);
+                .on_estimated_vblank_timer(&mut data.niri, output.clone())
+            {
+                data.signal_fifo(&output);
+            }
             TimeoutAction::Drop
         })
         .unwrap();
@@ -5765,6 +5798,75 @@ mod tests {
         temporary_drm_access_error, wants_10bit_formats, ColorFrameFailure, EdidHdrInfo,
         FrameRenderStatus, LldvAttempt,
     };
+
+    #[test]
+    fn cleared_output_can_wake_without_another_page_flip() {
+        use crate::niri::{LockRenderState, RedrawState};
+        use crate::tests::Fixture;
+
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        f.add_output(2, (100, 100));
+        let cleared = f.niri_output(1);
+        let other = f.niri_output(2);
+        let state = f.niri_state();
+        let niri = &mut state.niri;
+        for redraw_needed in [false, true] {
+            for output in [&cleared, &other] {
+                niri.output_state.get_mut(output).unwrap().redraw_state =
+                    RedrawState::WaitingForVBlank { redraw_needed };
+            }
+            niri.deactivate_monitors(&mut state.backend);
+            let output = niri.output_state.get_mut(&cleared).unwrap();
+            output.reset_after_clear(&niri.event_loop);
+            assert!(output.lock_render_state == LockRenderState::Unlocked);
+            assert_eq!(niri.is_queued(&cleared), redraw_needed);
+
+            niri.activate_monitors(&mut state.backend);
+            assert!(niri.is_queued(&cleared));
+            assert!(!niri.is_queued(&other));
+        }
+    }
+
+    #[test]
+    fn clear_cancels_estimated_vblank_and_cursor_retry() {
+        use std::time::Duration;
+
+        use crate::frame_clock::FrameClock;
+        use crate::niri::RedrawState;
+        use crate::tests::Fixture;
+
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        let output = f.niri_output(1);
+        let niri = f.niri();
+        let refresh = Some(Duration::from_millis(10));
+        let now = Duration::from_secs(1);
+        for queued in [false, true] {
+            let state = niri.output_state.get_mut(&output).unwrap();
+            state.redraw_state = RedrawState::Queued;
+            state.frame_clock = FrameClock::new(refresh, true);
+            state.frame_clock.presented(now);
+            state.last_drm_sequence = Some(42);
+            state.vblank_throttle.throttle(refresh, now, |_| {});
+            super::queue_estimated_vblank_timer(niri, output.clone(), now);
+            super::queue_cursor_update_timer(niri, &output, now);
+            if queued {
+                niri.queue_redraw(&output);
+            }
+
+            let state = niri.output_state.get_mut(&output).unwrap();
+            state.reset_after_clear(&niri.event_loop);
+            assert!(state.cursor_update_timer.is_none());
+            assert!(state.redraw_state.take_estimated_vblank().is_none());
+            assert_eq!(state.last_drm_sequence, None);
+            assert!(!state.vblank_throttle.throttle(refresh, now, |_| {}));
+            assert_eq!(state.frame_clock.cursor_update_deadline(now), None);
+            assert_eq!(state.frame_clock.refresh_interval(), refresh);
+            assert!(state.frame_clock.vrr());
+            assert_eq!(niri.is_queued(&output), queued);
+        }
+    }
 
     #[test]
     fn switching_hdr_signal_preserves_output_while_updating_connector_state() {

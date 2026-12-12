@@ -30,15 +30,24 @@ impl VBlankThrottle {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.cancel_timer();
+        self.last_vblank_timestamp = None;
+    }
+
+    fn cancel_timer(&mut self) {
+        if let Some(token) = self.throttle_timer_token.take() {
+            self.event_loop.remove(token);
+        }
+    }
+
     pub fn throttle(
         &mut self,
         refresh_interval: Option<Duration>,
         timestamp: Duration,
         mut call_vblank: impl FnMut(&mut State) + 'static,
     ) -> bool {
-        if let Some(token) = self.throttle_timer_token.take() {
-            self.event_loop.remove(token);
-        }
+        self.cancel_timer();
 
         if let Some((last, refresh)) = Option::zip(self.last_vblank_timestamp, refresh_interval) {
             let passed = timestamp.saturating_sub(last);
