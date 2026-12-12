@@ -111,6 +111,28 @@ pub struct OutputHdrCaps {
 }
 
 impl OutputHdrCaps {
+    pub(crate) fn get(output: &Output) -> Option<Self> {
+        output
+            .user_data()
+            .get::<Mutex<Self>>()
+            .map(|caps| *caps.lock().unwrap())
+            .or_else(|| output.user_data().get::<Self>().copied())
+    }
+
+    /// Refresh the sink's capabilities without replacing the Wayland output or changing
+    /// the image description of the last submitted frame.
+    pub(crate) fn set(self, output: &Output) {
+        output
+            .user_data()
+            .insert_if_missing_threadsafe(|| Mutex::new(self));
+        *output
+            .user_data()
+            .get::<Mutex<Self>>()
+            .unwrap()
+            .lock()
+            .unwrap() = self;
+    }
+
     /// Applies the `peak-luminance` override from the output's HDR config, if any.
     pub fn with_peak_luminance(self, peak_luminance: Option<f64>) -> Self {
         let Some(peak) = peak_luminance else {

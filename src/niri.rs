@@ -2824,7 +2824,7 @@ impl Niri {
     /// Returns the HDR config of an output, but only if the output can actually do HDR
     /// (driver + sink capabilities probed by the backend), together with those capabilities.
     fn output_hdr_config(&self, output: &Output) -> Option<(Hdr, OutputHdrCaps)> {
-        let caps = *output.user_data().get::<OutputHdrCaps>()?;
+        let caps = OutputHdrCaps::get(output)?;
         if !caps.supported {
             return None;
         }
@@ -2895,10 +2895,7 @@ impl Niri {
                 max_luminance,
                 max_frame_avg_luminance,
             },
-            None => output
-                .user_data()
-                .get::<OutputHdrCaps>()
-                .copied()
+            None => OutputHdrCaps::get(output)
                 .unwrap_or_default()
                 .with_peak_luminance(hdr.peak_luminance.map(|v| v.0)),
         };

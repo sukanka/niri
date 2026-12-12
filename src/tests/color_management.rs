@@ -320,6 +320,26 @@ fn output_description_tracks_committed_state_independently_of_hdr_preference() {
 }
 
 #[test]
+fn refreshed_sink_capabilities_do_not_relabel_a_committed_frame() {
+    let mut f = fixture_with_hdr_mode_on();
+    let output = f.niri_output(1);
+    let original = f.niri().output_description_for_blend(&output, true);
+    OutputColorState::set_committed(&output, original);
+    let mut caps = OutputHdrCaps::get(&output).unwrap();
+    assert_eq!(caps.max_luminance, 800);
+    caps.max_luminance = 550;
+    caps.set(&output);
+    let updated = f.niri().output_description_for_blend(&output, true);
+    assert_eq!(updated.mastering_luminance, Some((100, 550)));
+    assert_eq!(f.niri().output_blend_description(&output), original);
+    OutputColorState::set_committed(&output, updated);
+    assert_eq!(f.niri().output_blend_description(&output), updated);
+    OutputHdrCaps::default().set(&output);
+    assert!(!OutputHdrCaps::get(&output).unwrap().supported);
+    assert_eq!(f.niri().output_blend_description(&output), updated);
+}
+
+#[test]
 fn auto_hdr_preference_can_engage_while_committed_output_is_sdr() {
     let mut f = fixture_with_hdr_mode(HdrMode::Auto);
     let output = f.niri_output(1);

@@ -98,7 +98,9 @@ use crate::render_helpers::renderer::{AsGlesRenderer, AsVulkanRenderer};
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
 
+mod hdr_caps;
 mod hdr_vsif_recovery;
+use hdr_caps::ConnectorHdrCaps;
 use hdr_vsif_recovery::HdrVsifRecovery;
 
 /// Scanout formats offered on SDR outputs: 8-bit only. Requesting a 10-bit framebuffer is not
@@ -175,6 +177,7 @@ struct FrameData {
 
 pub struct OutputDevice {
     token: RegistrationToken,
+    hdr_probe_timer: Option<RegistrationToken>,
     // Can be None for display-only devices such as DisplayLink.
     render_node: Option<DrmNode>,
     drm_scanner: DrmScanner,
@@ -420,12 +423,7 @@ struct Surface {
     name: OutputName,
     compositor: GbmDrmCompositor,
     connector: connector::Handle,
-    /// Whether the driver and sink can do HDR on this connector: the connector exposes the
-    /// `Colorspace` (with BT2020_RGB) and `HDR_OUTPUT_METADATA` properties, and the sink's EDID
-    /// advertises the PQ EOTF.
-    hdr_supported: bool,
-    /// Keep the DV target separate from the static HDR10 EDID, including during fallback.
-    dolby_vision: Option<DolbyVisionCapabilities>,
+    caps: ConnectorHdrCaps,
     /// Validated D65 display target for LLDV, independent of the blend space.
     ll_dv_primaries: Option<Chromaticities>,
     /// Explicit RGB link depth for LLDV on this connector and compositor format.
@@ -435,8 +433,6 @@ struct Surface {
     submission_retry: SubmissionRetry,
     /// VRR tests and submissions can fail independently for each requested link state.
     vrr_failure: Option<VrrFailure>,
-    /// NVIDIA's HDMI VSIF property permits a bounded neutral/clear recovery.
-    vsif_recovery_supported: bool,
     hdr_vsif_recovery: HdrVsifRecovery,
     /// A previously prepared frame must keep the colour state it was rendered for.
     color_update_deferred: bool,
@@ -447,10 +443,7 @@ struct Surface {
         Option<niri_config::output::Hdr>,
         Option<niri_config::output::MaxBpc>,
     ),
-    /// HDR capabilities parsed from the sink's EDID.
-    edid_hdr: EdidHdrInfo,
-    /// Valid range of the connector's `max bpc` property, if it has one.
-    max_bpc_range: Option<RangeInclusive<u32>>,
+
     /// Whether the compositor was created offering 10-bit scanout formats (see
     /// [`wants_10bit_formats`]). The format list is fixed for the compositor's lifetime, so a
     /// config change that flips this recreates the output.
@@ -723,7 +716,7 @@ use crate::render_helpers::blend::DEFAULT_HDR_PEAK_LUMINANCE;
 
 /// HDR capabilities of the connected sink, parsed from its EDID (CTA HDR static metadata and
 /// colorimetry blocks).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct EdidHdrInfo {
     /// The sink accepts the SMPTE ST 2084 (PQ) EOTF.
     pq: bool,
@@ -1339,6 +1332,7 @@ impl Tty {
 
         let device = OutputDevice {
             token,
+            hdr_probe_timer: None,
             render_node,
             drm,
             gbm,
@@ -1547,12 +1541,22 @@ impl Tty {
             }
         }
 
+        // A display can change its HDR capabilities without changing its modes.
+        self.devices
+            .get_mut(&node)
+            .unwrap()
+            .refresh_hdr_caps(niri, node);
+
         // This will connect any new connectors if needed, and apply other changes, such as
         // connecting back the internal laptop monitor once it becomes the only monitor left.
         //
         // It will also call refresh_ipc_outputs(), which will catch the disconnected connectors
         // above.
         self.on_output_config_changed(niri);
+        self.devices
+            .get_mut(&node)
+            .unwrap()
+            .schedule_hdr_probe(niri, node);
     }
 
     fn device_removed(&mut self, device_id: dev_t, niri: &mut Niri) {
@@ -1584,6 +1588,9 @@ impl Tty {
         }
 
         let mut device = self.devices.remove(&node).unwrap();
+        if let Some(token) = device.hdr_probe_timer.take() {
+            niri.event_loop.remove(token);
+        }
         let device_fd = device.drm.device_fd().device_fd();
 
         if let Some(lease_state) = &mut device.drm_lease_state {
@@ -1784,32 +1791,13 @@ impl Tty {
                 .create_surface(crtc, mode, &[connector.handle()])?,
         );
 
-        // Probe the connector's color/HDR capabilities: HDR signalling needs the Colorspace
-        // (with BT2020_RGB) and HDR_OUTPUT_METADATA properties from the driver, plus a sink
-        // that accepts the PQ EOTF per its EDID.
-        let max_bpc_range = surface
-            .max_bpc_range(connector.handle())
-            .map_err(|err| warn!("error querying max bpc range: {err:?}"))
-            .ok()
-            .flatten();
-        let supports_bt2020 = surface
-            .supported_colorspaces(connector.handle())
-            .map_err(|err| warn!("error querying supported colorspaces: {err:?}"))
-            .is_ok_and(|cs| cs.contains(&Colorspace::Bt2020Rgb));
-        let supports_hdr_metadata = surface
-            .hdr_metadata_supported(connector.handle())
-            .unwrap_or(false);
-        let edid_hdr = get_edid_info(&device.drm, connector.handle())
-            .map(|info| EdidHdrInfo::from_edid(&info))
-            .unwrap_or_default();
-        let hdr_supported = supports_bt2020 && supports_hdr_metadata && edid_hdr.pq;
-        let supports_vsif = surface
-            .hdmi_vsif_supported(connector.handle())
-            .unwrap_or(false);
-        let dolby_vision = smithay_drm_extras::display_info::get_dolby_vision_info(
-            &device.drm,
-            connector.handle(),
-        );
+        let caps =
+            ConnectorHdrCaps::probe(&device.drm, &surface, &connector, None).unwrap_or_default();
+        let hdr_supported = caps.supported();
+        let edid_hdr = caps.edid;
+        let supports_bt2020 = caps.supports_bt2020;
+        let supports_hdr_metadata = caps.supports_hdr_metadata;
+        let dolby_vision = caps.dolby_vision;
         let hdr_signal = config
             .hdr
             .as_ref()
@@ -1821,8 +1809,8 @@ impl Tty {
             supports_hdr_metadata,
             edid_pq = edid_hdr.pq,
             edid_bt2020_rgb = edid_hdr.bt2020_rgb,
-            ?max_bpc_range,
-            supports_vsif,
+            max_bpc_range = ?caps.max_bpc_range,
+            supports_vsif = caps.vsif,
             ?dolby_vision,
             "connector color capabilities"
         );
@@ -1910,12 +1898,7 @@ impl Tty {
             .user_data()
             .insert_if_missing(|| TtyOutputState { node, crtc });
         output.user_data().insert_if_missing(|| output_name.clone());
-        output.user_data().insert_if_missing(|| OutputHdrCaps {
-            supported: hdr_supported,
-            max_luminance: edid_hdr.max_luminance,
-            min_luminance: edid_hdr.min_luminance,
-            max_frame_avg_luminance: edid_hdr.max_frame_avg_luminance,
-        });
+        caps.output_caps().set(&output);
         // A requested or successfully tested HDR state is not yet a displayed frame.
         OutputColorState::set_committed(&output, ImageDescription::SRGB);
         if let Some(x) = orientation {
@@ -2211,14 +2194,7 @@ impl Tty {
 
         // Check LLDV eligibility against the compositor's actual format, including any
         // fallback to an 8-bit framebuffer after the render probe.
-        let vsif_recovery_supported =
-            supports_vsif && connector.interface() == connector::Interface::HDMIA;
-        let ll_dv_bpc = ll_dv_output_bpc(
-            hdr_supported && vsif_recovery_supported,
-            compositor.format(),
-            dolby_vision,
-            &max_bpc_range,
-        );
+        let ll_dv_bpc = caps.ll_dv_bpc(compositor.format());
         if hdr_signal == HdrSignal::LowLatencyDolbyVision && ll_dv_bpc.is_none() {
             warn!(connector = connector_name, format = ?compositor.format(),
                 "LLDV requires PQ, HDMI VSIF, DV V2 HDMI low-latency RGB 10/12-bit support and a 10-bit framebuffer, falling back to HDR10");
@@ -2227,11 +2203,17 @@ impl Tty {
             &config,
             hdr_supported,
             edid_hdr,
-            &max_bpc_range,
+            &caps.max_bpc_range,
             ll_dv_bpc,
         );
         let fallback = if is_ll_dv_state(initial) {
-            initial_connector_color_state(&config, hdr_supported, edid_hdr, &max_bpc_range, None)
+            initial_connector_color_state(
+                &config,
+                hdr_supported,
+                edid_hdr,
+                &caps.max_bpc_range,
+                None,
+            )
         } else {
             initial
         };
@@ -2286,20 +2268,16 @@ impl Tty {
         let mut surface = Surface {
             name: output_name,
             connector: connector.handle(),
-            hdr_supported,
-            dolby_vision,
+            caps,
             ll_dv_primaries: dolby_vision.and_then(|dv| target_primaries(dv.primaries)),
             ll_dv_bpc,
             color_retries: ColorRetries::default(),
             submission_retry: SubmissionRetry::armed(),
             vrr_failure: None,
-            vsif_recovery_supported,
             hdr_vsif_recovery: HdrVsifRecovery::default(),
             color_update_deferred: false,
             retry_color_restore: false,
             color_config: (config.hdr, config.max_bpc),
-            edid_hdr,
-            max_bpc_range,
             wants_10bit_formats,
             last_blend: None,
             composition: TtyComposition::default(),
@@ -2796,14 +2774,14 @@ impl Tty {
                         || surface.hdr_vsif_recovery.in_progress()
                         || Some(surface.compositor.pending_color_state()) != current_color_state,
                     format: surface.compositor.format(),
-                    edid: surface.edid_hdr,
-                    dolby_vision: surface.dolby_vision,
-                    hdr_supported: surface.hdr_supported,
+                    edid: surface.caps.edid,
+                    dolby_vision: surface.caps.dolby_vision,
+                    hdr_supported: surface.caps.supported(),
                     hdr10_rejected: retry.failed_color_state.and_then(connector_hdr_signal)
                         == Some(niri_ipc::OutputHdrSignal::Hdr10),
                     ll_dv_rejected: retry.ll_dv_attempt == LldvAttempt::Hdr10,
                     ll_dv_link_failure: retry.ll_dv_link_failure.as_deref(),
-                    vsif_supported: surface.vsif_recovery_supported,
+                    vsif_supported: surface.caps.vsif,
                     ll_dv_bpc: surface.ll_dv_bpc,
                 }
                 .to_ipc(requested, OutputColorState::committed_frame(output))
@@ -2944,10 +2922,10 @@ impl Tty {
                 .as_ref()
                 .and_then(|h| h.peak_luminance)
                 .map(|v| v.0);
-            let hdr10_edid = surface.edid_hdr.with_peak_luminance(peak);
-            let hdr_allowed = hdr_config.is_some() && surface.hdr_supported;
+            let hdr10_edid = surface.caps.edid.with_peak_luminance(peak);
+            let hdr_allowed = hdr_config.is_some() && surface.caps.supported();
             let max_bpc = output_config
-                .map(|o| effective_max_bpc(o, &surface.max_bpc_range))
+                .map(|o| effective_max_bpc(o, &surface.caps.max_bpc_range))
                 .unwrap_or(None);
             let always_on = hdr_config.as_ref().is_some_and(|h| h.mode == HdrMode::On);
             let reference_luminance = hdr_config
@@ -2983,7 +2961,11 @@ impl Tty {
                 // then kept until HDR is left.
                 let pending = surface.compositor.pending_color_state();
                 let hdr_metadata = match pending.hdr_metadata {
-                    Some(metadata) if !always_on && pending.colorspace == Colorspace::Bt2020Rgb => {
+                    Some(metadata)
+                        if !always_on
+                            && surface.last_frame_status.is_some()
+                            && pending.colorspace == Colorspace::Bt2020Rgb =>
+                    {
                         metadata
                     }
                     _ if always_on => display_hdr_metadata(&hdr10_edid),
@@ -3031,8 +3013,9 @@ impl Tty {
                 is_ll_dv_state(staged),
                 reference_luminance,
                 surface
-                    .edid_hdr
-                    .for_frame(staged, surface.dolby_vision, peak),
+                    .caps
+                    .edid
+                    .for_frame(staged, surface.caps.dolby_vision, peak),
                 peak,
                 hdr_config.as_ref().is_some_and(|h| h.linear_blending),
                 hdr_config.is_some_and(|h| h.dither),
@@ -3743,6 +3726,9 @@ impl Tty {
         // the CRTC to active. This makes sure we always enable a CRTC
         // within an atomic operation.
         if active {
+            for (&node, device) in &mut self.devices {
+                device.schedule_hdr_probe(niri, node);
+            }
             return;
         }
 
@@ -3970,7 +3956,7 @@ impl Tty {
                 if output_format_change_requires_recreation(
                     surface.wants_10bit_formats,
                     &config,
-                    surface.hdr_supported,
+                    surface.caps.supported(),
                     disable_10bit_output,
                 ) {
                     debug!(
@@ -4956,10 +4942,7 @@ fn pick_mode(
     mode.map(|m| (*m, fallback))
 }
 
-fn get_edid_info(
-    device: &DrmDevice,
-    connector: connector::Handle,
-) -> anyhow::Result<libdisplay_info::info::Info> {
+fn get_edid_data(device: &DrmDevice, connector: connector::Handle) -> anyhow::Result<Vec<u8>> {
     let (_, info, value) =
         find_drm_property(device, connector, "EDID").context("no EDID property")?;
     let blob = info
@@ -4967,10 +4950,9 @@ fn get_edid_info(
         .convert_value(value)
         .as_blob()
         .context("EDID was not blob type")?;
-    let data = device
+    device
         .get_property_blob(blob)
-        .context("error getting EDID blob value")?;
-    libdisplay_info::info::Info::parse_edid(&data).context("error parsing EDID")
+        .context("error getting EDID blob value")
 }
 
 /// Formats a plane color pipeline as a compact one-line summary for logging, e.g.
@@ -5639,7 +5621,7 @@ fn reject_color_state(
     } else if invalid_color_state_error(err)
         && surface
             .hdr_vsif_recovery
-            .begin(surface.vsif_recovery_supported, current, target)
+            .begin(surface.caps.vsif, current, target)
     {
         retry.failed_color_state = None;
         warn!(connector = surface.name.connector,
@@ -6085,7 +6067,10 @@ fn make_output_name(
     connector: connector::Handle,
     connector_name: String,
 ) -> OutputName {
-    let info = get_edid_info(device, connector)
+    let info = get_edid_data(device, connector)
+        .and_then(|data| {
+            libdisplay_info::info::Info::parse_edid(&data).context("error parsing EDID")
+        })
         .map_err(|err| warn!("error getting EDID info for {connector_name}: {err:?}"))
         .ok();
     OutputName {
