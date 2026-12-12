@@ -172,6 +172,7 @@ struct FrameData {
     target_presentation_time: Duration,
     color_description: FrameColor,
     color_key: ColorKey,
+    requested_hdr10: Option<HdrOutputMetadata>,
     render_status: FrameRenderStatus,
 }
 
@@ -1571,20 +1572,22 @@ impl Tty {
             for (&crtc, surface) in &mut device.surfaces {
                 let previous = surface.compositor.current_color_state();
                 let pending = surface.compositor.pending_frame().is_some();
-                match surface.compositor.reset_state() {
-                    Err(err) => warn!("error resetting DrmCompositor state: {err:?}"),
-                    // A disabled CRTC can't deliver the old page flip. Only abandon the
-                    // wait if Smithay discarded that frame during a successful reset.
-                    Ok(()) if pending && surface.compositor.pending_frame().is_none() => {
-                        surface.reset_after_clear(niri, node, crtc);
+                let reset = surface.compositor.reset_state();
+                // A blob rebuild can fail after an independent hardware read has confirmed
+                // the CRTC is disabled. A dropped flip no longer has an event to wait for.
+                if pending && surface.compositor.pending_frame().is_none() {
+                    surface.reset_after_clear(niri, node, crtc);
+                } else if reset.is_ok() {
+                    // A different session can light a previously blanked CRTC.
+                    if surface.compositor.current_mode().size() != (0, 0) {
+                        surface.flip_boundary.cleared = false;
                     }
-                    Ok(()) => {
-                        // A reprobe can lose an explicit HDMI request while retaining the
-                        // Dolby VSIF. Wait for our next submission before reporting its link.
-                        if surface.compositor.current_color_state() != previous {
-                            surface.last_frame_status = None;
-                        }
+                    if surface.compositor.current_color_state() != previous {
+                        surface.last_frame_status = None;
                     }
+                }
+                if let Err(err) = reset {
+                    warn!("error resetting DrmCompositor state: {err:?}");
                 }
                 surface.compositor.reset_buffers();
             }
@@ -2961,6 +2964,7 @@ impl Tty {
             fullscreen_hdr,
             content_hint,
             hdr_requested,
+            requested_hdr10,
         ) = {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
@@ -3008,14 +3012,8 @@ impl Tty {
                 // is a modeset regardless, so it is taken from the content that engages HDR and
                 // then kept until HDR is left.
                 let pending = surface.compositor.pending_color_state();
-                let hdr_metadata = match pending.hdr_metadata {
-                    Some(metadata)
-                        if !always_on
-                            && surface.last_frame_status.is_some()
-                            && pending.colorspace == Colorspace::Bt2020Rgb =>
-                    {
-                        metadata
-                    }
+                let hdr_metadata = match surface.color_retries.reusable_hdr10(pending) {
+                    Some(metadata) if !always_on => metadata,
                     _ if always_on => display_hdr_metadata(&hdr10_edid),
                     _ => fullscreen_hdr
                         .as_ref()
@@ -3070,6 +3068,7 @@ impl Tty {
                 fullscreen_hdr,
                 source.hint,
                 blend_hdr,
+                hdr_metadata,
             )
         };
 
@@ -3377,6 +3376,7 @@ impl Tty {
                         presentation_feedbacks,
                         target_presentation_time,
                         color_key: surface.color_retries.key(drm_compositor.vrr_enabled()),
+                        requested_hdr10,
                         render_status: FrameRenderStatus {
                             content_hint,
                             hdr_requested,
@@ -3774,8 +3774,13 @@ impl Tty {
         // the CRTC to active. This makes sure we always enable a CRTC
         // within an atomic operation.
         if active {
+            let mut reconfigure = false;
             for (&node, device) in &mut self.devices {
+                reconfigure |= device.refresh_hdr_caps(niri, node);
                 device.schedule_hdr_probe(niri, node);
+            }
+            if reconfigure {
+                self.on_output_config_changed(niri);
             }
             return;
         }
@@ -5162,6 +5167,7 @@ impl SubmissionRetry {
 struct ColorRetries {
     by_vrr: [ColorFailures; 2],
     generation: u64,
+    accepted_hdr10: Option<HdrOutputMetadata>,
 }
 
 #[derive(Debug, Default)]
@@ -5213,7 +5219,26 @@ impl ColorRetries {
         &mut self.by_vrr[usize::from(vrr)]
     }
 
+    fn reusable_hdr10(&self, pending: ConnectorColorState) -> Option<HdrOutputMetadata> {
+        self.accepted_hdr10.filter(|metadata| {
+            pending.colorspace == Colorspace::Bt2020Rgb && pending.hdr_metadata == Some(*metadata)
+        })
+    }
+
+    fn submitted_hdr10(
+        &mut self,
+        key: ColorKey,
+        requested: Option<HdrOutputMetadata>,
+        actual: ConnectorColorState,
+    ) {
+        // A successful flip under the old signal can follow a failed test of a new EDID target.
+        self.accepted_hdr10 = requested.filter(|metadata| {
+            key.generation == self.generation && actual.hdr_metadata == Some(*metadata)
+        });
+    }
+
     fn reset(&mut self) {
+        self.accepted_hdr10 = None;
         self.by_vrr = Default::default();
         self.generation = self.generation.wrapping_add(1);
     }
@@ -5302,6 +5327,11 @@ fn publish_committed_frame(output: &Output, surface: &mut Surface, clock: &mut F
         return false;
     };
     OutputColorState::set_committed_frame(output, frame.user_data.color_description);
+    surface.color_retries.submitted_hdr10(
+        frame.user_data.color_key,
+        frame.user_data.requested_hdr10,
+        surface.compositor.current_color_state(),
+    );
     let mut status = frame.user_data.render_status;
     // The Wayland output and pending_mode() can already reflect a future modeset.
     status.mode = Some(ipc_mode(surface.compositor.current_mode()));
@@ -6426,6 +6456,36 @@ mod tests {
             failed.deferred_test(&GbmFrameError::DrmError(DrmError::NoPlane)),
             None
         );
+    }
+
+    #[test]
+    fn stale_or_fallback_flips_do_not_pin_the_previous_hdr10_target() {
+        let mut retries = super::ColorRetries::default();
+        let first = retries.key(false);
+        let target = |peak| {
+            hdr_connector_color_state(
+                Some(display_hdr_metadata(&EdidHdrInfo {
+                    max_luminance: peak,
+                    ..Default::default()
+                })),
+                super::HdrSignal::Hdr10,
+                None,
+                None,
+            )
+        };
+        let old = target(800);
+        let new = target(500);
+        retries.submitted_hdr10(first, old.hdr_metadata, old);
+        assert_eq!(retries.reusable_hdr10(old), old.hdr_metadata);
+        retries.reset();
+        retries.submitted_hdr10(first, old.hdr_metadata, old);
+        assert!(retries.reusable_hdr10(old).is_none());
+        let current = retries.key(true);
+        retries.submitted_hdr10(current, new.hdr_metadata, old);
+        assert!(retries.reusable_hdr10(old).is_none());
+        retries.submitted_hdr10(current, new.hdr_metadata, new);
+        assert_eq!(retries.reusable_hdr10(new), new.hdr_metadata);
+        assert!(retries.reusable_hdr10(old).is_none());
     }
 
     #[test]
