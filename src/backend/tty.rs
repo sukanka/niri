@@ -498,15 +498,29 @@ struct Surface {
 struct FlipBoundary {
     since: Duration,
     cleared: bool,
+    first: bool,
 }
 
 impl FlipBoundary {
+    fn new(since: Duration, cleared: bool) -> Self {
+        Self {
+            since,
+            cleared,
+            first: true,
+        }
+    }
+
+    fn ambiguous(&self, timestamp: Duration) -> bool {
+        self.first && timestamp.is_zero()
+    }
+
     fn accept(&mut self, pending: bool, timestamp: Duration) -> bool {
         // Some drivers have no monotonic timestamps. They still need a pending flip.
         if !pending || (!timestamp.is_zero() && timestamp < self.since) {
             return false;
         }
         self.cleared = false;
+        self.first = false;
         true
     }
 }
@@ -624,10 +638,7 @@ fn stage_vrr(
 impl Surface {
     /// Only after Smithay has confirmed the CRTC is disabled and discarded its queue.
     fn reset_after_clear(&mut self, niri: &mut Niri, node: DrmNode, crtc: crtc::Handle) {
-        self.flip_boundary = FlipBoundary {
-            since: get_monotonic_time(),
-            cleared: true,
-        };
+        self.flip_boundary = FlipBoundary::new(get_monotonic_time(), true);
         drop(self.vblank_frame.take());
         if let Some((_, state)) = niri.output_state.iter_mut().find(|(output, _)| {
             output
@@ -2351,10 +2362,7 @@ impl Tty {
             gamma_props,
             pending_gamma_change: None,
             post_blend_unsupported_logged: false,
-            flip_boundary: FlipBoundary {
-                since: get_monotonic_time(),
-                cleared,
-            },
+            flip_boundary: FlipBoundary::new(get_monotonic_time(), cleared),
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -2471,6 +2479,7 @@ impl Tty {
         };
         // Check the raw event before applying the zero-time debug override or updating
         // the redraw and lock states of a replacement output on the same CRTC.
+        let ambiguous = surface.flip_boundary.ambiguous(presentation_time);
         if !surface.flip_boundary.accept(
             surface.compositor.pending_frame().is_some(),
             presentation_time,
@@ -2520,6 +2529,35 @@ impl Tty {
             error!("missing output in global space for {name}");
             return None;
         };
+
+        // With no monotonic timestamp the first event could belong to a CRTC's
+        // discarded queue. A synchronous blank is valid lock evidence even then.
+        // Already secured outputs must not repeat this while waiting on other heads.
+        if ambiguous
+            && niri.output_state.get(&output).is_some_and(|state| {
+                state.lock_render_state == crate::niri::LockRenderState::Unlocked
+            })
+        {
+            if let Some(id) = surface
+                .compositor
+                .pending_frame()
+                .and_then(|frame| frame.user_data.lock_id.clone())
+                .filter(|id| niri.pending_lock_id().as_ref() == Some(id))
+            {
+                match surface.compositor.clear() {
+                    Ok(()) => {
+                        surface.reset_after_clear(niri, node, crtc);
+                        niri.finish_lock_frame(&output, id, true);
+                        niri.queue_redraw(&output);
+                        return None;
+                    }
+                    Err(err) => {
+                        warn!("could not verify a timestamp-less lock flip: {err:?}");
+                        niri.finish_lock_frame(&output, id, false);
+                    }
+                }
+            }
+        }
 
         let Some(output_state) = niri.output_state.get_mut(&output) else {
             error!("missing output state for {name}");
@@ -6298,12 +6336,16 @@ mod tests {
 
         let since = Duration::from_secs(20);
         for cleared in [false, true] {
-            let mut boundary = super::FlipBoundary { since, cleared };
+            let mut boundary = super::FlipBoundary::new(since, cleared);
+            assert!(boundary.ambiguous(Duration::ZERO));
+            assert!(!boundary.ambiguous(since));
             assert!(!boundary.accept(false, Duration::ZERO));
             assert!(!boundary.accept(false, since));
             assert!(!boundary.accept(true, since - Duration::from_micros(1)));
             assert_eq!(boundary.cleared, cleared);
+            assert!(boundary.ambiguous(Duration::ZERO));
             assert!(boundary.accept(true, since));
+            assert!(!boundary.ambiguous(Duration::ZERO));
             assert!(!boundary.cleared);
             assert!(!boundary.accept(true, since - Duration::from_millis(1)));
             assert!(boundary.accept(true, Duration::ZERO));
