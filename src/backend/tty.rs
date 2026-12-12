@@ -2204,8 +2204,6 @@ impl Tty {
             }
         }
 
-        let vrr_enabled = compositor.vrr_enabled();
-
         let vblank_frame_name =
             tracy_client::FrameName::new_leak(format!("vblank on {connector_name}"));
         let time_since_presentation_plot_name = tracy_client::PlotName::new_leak(format!(
@@ -2262,7 +2260,8 @@ impl Tty {
         let res = device.surfaces.insert(crtc, surface);
         assert!(res.is_none(), "crtc must not have already existed");
 
-        niri.add_output(output.clone(), Some(refresh_interval(mode)), vrr_enabled);
+        // The initial VRR request has only passed TEST_ONLY so far.
+        niri.add_output(output.clone(), Some(refresh_interval(mode)), false);
 
         if niri.monitors_active {
             // Redraw the new monitor.
@@ -2542,9 +2541,10 @@ impl Tty {
             }
         }
 
-        // frame_submitted() may have submitted a previously queued frame. Only its
-        // successful DRM commit may publish the associated output color description.
-        publish_committed_frame(&output, surface);
+        // This timestamp belongs to the old frame. Submitting the queued frame can
+        // change VRR and reset the clock for the next presentation.
+        output_state.frame_clock.presented(presentation_time);
+        let vrr_changed = publish_committed_frame(&output, surface, &mut output_state.frame_clock);
         redraw_needed |= advance_vsif_recovery(surface);
         redraw_needed |= surface.color_update_deferred || surface.retry_vrr();
 
@@ -2572,8 +2572,6 @@ impl Tty {
         }
         output_state.last_drm_sequence = Some(meta.sequence);
 
-        output_state.frame_clock.presented(presentation_time);
-
         if redraw_needed || output_state.unfinished_animations_remain {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()
@@ -2585,6 +2583,9 @@ impl Tty {
             niri.send_frame_callbacks(&output);
         }
 
+        if vrr_changed {
+            self.refresh_ipc_outputs(niri);
+        }
         Some(output)
     }
 
@@ -3269,10 +3270,12 @@ impl Tty {
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
-                            if drm_compositor.queued_frame().is_none() {
-                                publish_committed_frame(output, surface);
-                            }
                             let output_state = niri.output_state.get_mut(output).unwrap();
+                            let vrr_changed = publish_committed_frame(
+                                output,
+                                surface,
+                                &mut output_state.frame_clock,
+                            );
                             if let Some(token) = output_state.cursor_update_timer.take() {
                                 niri.event_loop.remove(token);
                             }
@@ -3297,6 +3300,9 @@ impl Tty {
                                 output_state.frame_callback_sequence.wrapping_add(1);
 
                             advance_vsif_recovery(surface);
+                            if vrr_changed {
+                                self.refresh_ipc_outputs(niri);
+                            }
 
                             return RenderResult::Submitted;
                         }
@@ -3535,16 +3541,14 @@ impl Tty {
                     .unwrap_or_else(|| {
                         is_vrr_capable(&device.drm, connector.handle()) == Some(true)
                     });
-                let vrr_enabled = surface.is_some_and(|surface| surface.compositor.vrr_enabled());
-
-                let logical = niri
-                    .global_space
-                    .outputs()
-                    .find(|output| {
-                        let tty_state: &TtyOutputState = output.user_data().get().unwrap();
-                        tty_state.node == *node && tty_state.crtc == crtc
-                    })
-                    .map(logical_output);
+                let output = niri.global_space.outputs().find(|output| {
+                    let tty_state: &TtyOutputState = output.user_data().get().unwrap();
+                    tty_state.node == *node && tty_state.crtc == crtc
+                });
+                let logical = output.map(logical_output);
+                let vrr_enabled = output
+                    .and_then(|output| niri.output_state.get(output))
+                    .is_some_and(|state| state.frame_clock.vrr());
 
                 let id = device.known_crtcs.get(&crtc).map(|info| info.id);
                 let id = id.unwrap_or_else(|| {
@@ -3673,34 +3677,25 @@ impl Tty {
         let demand_changed = output_state.on_demand_vrr_enabled != enable_vrr;
         output_state.on_demand_vrr_enabled = enable_vrr;
         let enable_vrr = enable_vrr && !locked;
-        if !demand_changed && output_state.frame_clock.vrr() == enable_vrr {
+        let state: &TtyOutputState = output.user_data().get().unwrap();
+        let Some(surface) = self
+            .devices
+            .get_mut(&state.node)
+            .and_then(|device| device.surfaces.get_mut(&state.crtc))
+        else {
+            return;
+        };
+        // Cancelling a request, even without a DRM change, ends its retry budget.
+        if demand_changed {
+            surface.vrr_failure = None;
+        } else if surface.compositor.vrr_enabled() == enable_vrr
+            || surface.vrr_failure.is_some_and(|f| f.enabled == enable_vrr)
+        {
+            // Retry an identical failure only at the start of a later frame.
             return;
         }
-        for (&node, device) in self.devices.iter_mut() {
-            for (&crtc, surface) in device.surfaces.iter_mut() {
-                let tty_state: &TtyOutputState = output.user_data().get().unwrap();
-                if tty_state.node == node && tty_state.crtc == crtc {
-                    // Cancelling a request, even without a DRM change, ends its retry budget.
-                    if demand_changed {
-                        surface.vrr_failure = None;
-                    }
-                    // Retry an identical failure only at the start of a later frame.
-                    if surface.vrr_failure.is_some_and(|f| f.enabled == enable_vrr) {
-                        return;
-                    }
-                    let changed = surface.update_vrr(enable_vrr);
-                    output_state
-                        .frame_clock
-                        .set_vrr(surface.compositor.vrr_enabled());
-                    if changed || surface.retry_vrr() {
-                        niri.queue_redraw(output);
-                    }
-                    if changed {
-                        self.refresh_ipc_outputs(niri);
-                    }
-                    return;
-                }
-            }
+        if surface.update_vrr(enable_vrr) || surface.retry_vrr() {
+            niri.queue_redraw(output);
         }
     }
 
@@ -3738,10 +3733,6 @@ impl Tty {
             connector = surface.name.connector,
             locked, enabled, "updated VRR policy"
         );
-        output_state
-            .frame_clock
-            .set_vrr(surface.compositor.vrr_enabled());
-        self.refresh_ipc_outputs(niri);
     }
 
     fn compute_ignored_nodes(&self) -> HashSet<DrmNode> {
@@ -3943,11 +3934,6 @@ impl Tty {
                 }
 
                 let vrr_changed = surface.update_vrr(vrr);
-                if vrr_changed {
-                    output_state
-                        .frame_clock
-                        .set_vrr(surface.compositor.vrr_enabled());
-                }
 
                 if change_mode {
                     if fallback {
@@ -3994,7 +3980,7 @@ impl Tty {
                     output.set_preferred(wl_mode);
                     output_state.frame_clock = FrameClock::new(
                         Some(refresh_interval(mode)),
-                        surface.compositor.vrr_enabled(),
+                        output_state.frame_clock.vrr(),
                     );
                     niri.output_resized(&output);
                 } else if vrr_changed || color_changed || surface.retry_vrr() {
@@ -5190,19 +5176,29 @@ fn is_hdr_color_state(state: ConnectorColorState) -> bool {
     state.hdr_metadata.is_some() || is_ll_dv_state(state)
 }
 
-fn publish_committed_frame(output: &Output, surface: &mut Surface) {
-    // Only a pending frame has passed the real DRM commit. A queued frame may
-    // still fail, leaving the previous signal and HDMI settings in effect.
-    if let Some(frame) = surface.compositor.pending_frame() {
-        OutputColorState::set_committed_frame(output, frame.user_data.color_description);
-        let mut status = frame.user_data.render_status;
-        // The Wayland output and pending_mode() can already reflect a future modeset.
-        status.mode = Some(ipc_mode(surface.compositor.current_mode()));
-        status.presentation_mode = Some(frame.presentation_mode);
-        status.vrr_enabled = Some(surface.compositor.vrr_enabled());
-        surface.submission_retry.submitted();
-        surface.last_frame_status = Some(status);
+/// Return whether the submitted VRR state changed and needs publishing over IPC.
+fn publish_committed_frame(output: &Output, surface: &mut Surface, clock: &mut FrameClock) -> bool {
+    // While a frame is queued the pending frame still belongs to the previous
+    // submission. Its VRR setting can differ from Smithay's staged state.
+    if surface.compositor.queued_frame().is_some() {
+        return false;
     }
+    let Some(frame) = surface.compositor.pending_frame() else {
+        return false;
+    };
+    OutputColorState::set_committed_frame(output, frame.user_data.color_description);
+    let mut status = frame.user_data.render_status;
+    // The Wayland output and pending_mode() can already reflect a future modeset.
+    status.mode = Some(ipc_mode(surface.compositor.current_mode()));
+    status.presentation_mode = Some(frame.presentation_mode);
+    // Smithay can apply a VRR change to an already queued frame at submission.
+    let vrr = surface.compositor.vrr_enabled();
+    status.vrr_enabled = Some(vrr);
+    surface.submission_retry.submitted();
+    surface.last_frame_status = Some(status);
+    let changed = clock.vrr() != vrr;
+    clock.set_vrr(vrr);
+    changed
 }
 
 fn connector_hdr_signal(state: ConnectorColorState) -> Option<niri_ipc::OutputHdrSignal> {
