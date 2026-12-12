@@ -2690,11 +2690,7 @@ impl Tty {
                     .surfaces
                     .get(&state.crtc)
             })
-            .is_some_and(|surface| {
-                surface.hdr_vsif_recovery.in_progress()
-                    || surface.color_update_deferred
-                    || surface.retry_vrr()
-            });
+            .is_some_and(|surface| surface.color_update_deferred || surface.retry_vrr());
         if output_state.unfinished_animations_remain || color_redraw {
             niri.queue_redraw(&output);
         } else {
@@ -3362,7 +3358,7 @@ impl Tty {
                                 niri.event_loop.remove(token);
                             }
                             let new_state = RedrawState::WaitingForVBlank {
-                                redraw_needed: surface.hdr_vsif_recovery.in_progress()
+                                redraw_needed: advance_vsif_recovery(surface)
                                     || surface.color_update_deferred,
                             };
                             match mem::replace(&mut output_state.redraw_state, new_state) {
@@ -3381,11 +3377,9 @@ impl Tty {
                             output_state.frame_callback_sequence =
                                 output_state.frame_callback_sequence.wrapping_add(1);
 
-                            advance_vsif_recovery(surface);
                             if vrr_changed {
                                 self.refresh_ipc_outputs(niri);
                             }
-
                             return RenderResult::Submitted;
                         }
                         Err(err) => {
@@ -5137,26 +5131,22 @@ struct ColorFailures {
     failed_color_state: Option<ConnectorColorState>,
     /// A permanent rollback failure only blocks this exact pending/accepted pair.
     blocked_restore: Option<(ConnectorColorState, ConnectorColorState)>,
-    resource_failures: u8,
+    test_failures: u8,
 }
 
 impl ColorFailures {
-    /// Buffer acquisition and export precede the connector test. A resource failure
-    /// gives no evidence about signal support, even if its errno is permanent.
-    /// Return None only when a DRM rejection may advance the fallback state.
+    /// A flip using the old signal can succeed while the test keeps failing.
+    /// Only a successful test or reset replenishes this separate retry budget.
     fn deferred_test(&mut self, err: &GbmFrameError) -> Option<bool> {
-        if temporary_color_state_error(err) {
-            return Some(true);
-        }
-        if matches!(err, FrameError::DrmError(_)) {
+        if drm_rejected_color_state(err) {
             return None;
         }
-        self.resource_failures = self.resource_failures.saturating_add(1);
-        Some(self.resource_failures <= 4)
+        self.test_failures = self.test_failures.saturating_add(1);
+        Some(self.test_failures <= MAX_AUTOMATIC_RETRIES)
     }
 
     fn accepted(&mut self) {
-        self.resource_failures = 0;
+        self.test_failures = 0;
         self.blocked_restore = None;
     }
 }
@@ -5498,6 +5488,12 @@ fn temporary_color_state_error(err: &GbmFrameError) -> bool {
     }
 }
 
+// Buffer allocation and export can fail before DRM sees the request, including
+// during the final VSIF clear. Only a permanent DRM error can reject a step.
+fn drm_rejected_color_state(err: &GbmFrameError) -> bool {
+    matches!(err, FrameError::DrmError(err) if !temporary_drm_error(err))
+}
+
 fn invalid_color_state_error(err: &GbmFrameError) -> bool {
     matches!(err, FrameError::DrmError(DrmError::Access(access))
         if access.source.kind() == io::ErrorKind::InvalidInput)
@@ -5506,16 +5502,15 @@ fn invalid_color_state_error(err: &GbmFrameError) -> bool {
 fn advance_vsif_recovery(surface: &mut Surface) -> bool {
     let current = surface.compositor.current_color_state();
     let pending = surface.compositor.pending_color_state();
-    let was_active = surface.hdr_vsif_recovery.in_progress();
-    let active = surface.hdr_vsif_recovery.applied(current, pending);
-    if was_active && !active {
+    let advanced = surface.hdr_vsif_recovery.applied(current, pending);
+    if advanced && !surface.hdr_vsif_recovery.in_progress() {
         debug!(
             connector = surface.name.connector,
             hdr = is_hdr_color_state(current),
             "finished HDMI VSIF recovery sequence"
         );
     }
-    active
+    advanced
 }
 
 // Before our first commit, the hardware can still carry a previous session's
@@ -5746,13 +5741,10 @@ fn color_frame_failure(
     {
         return ColorFrameFailure::Ignore;
     }
-    if queued || temporary_color_state_error(err) {
-        return ColorFrameFailure::Defer;
-    }
-    if recovering || matches!(err, FrameError::DrmError(_)) {
-        ColorFrameFailure::Reject
+    if queued || !drm_rejected_color_state(err) {
+        ColorFrameFailure::Defer
     } else {
-        ColorFrameFailure::Ignore
+        ColorFrameFailure::Reject
     }
 }
 
@@ -5831,7 +5823,7 @@ fn recover_after_frame_error(
             }
         }
         ColorFrameFailure::Defer => {
-            surface.color_update_deferred = true;
+            surface.color_update_deferred |= surface.submission_retry.retry_render();
             if !queued {
                 surface.last_blend = None;
             }
@@ -6365,6 +6357,84 @@ mod tests {
             failed.deferred_test(&GbmFrameError::DrmError(DrmError::NoPlane)),
             None
         );
+    }
+
+    #[test]
+    fn busy_color_tests_stop_redrawing_without_rejecting_the_target() {
+        use super::{ColorRetries, DrmError, GbmFrameError};
+
+        let mut history = ColorRetries::default();
+        let errors = [
+            GbmFrameError::NoFreeSlotsError,
+            GbmFrameError::DrmError(DrmError::DrmMasterFailed),
+            GbmFrameError::Allocator(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        ];
+        let failed = history.current_mut(false);
+        for i in 0..300 {
+            assert_eq!(failed.deferred_test(&errors[i % errors.len()]), Some(i < 4));
+        }
+        assert_eq!(failed.failed_color_state, None);
+        assert_eq!(failed.blocked_restore, None);
+        // A later test driven by client damage still gets to succeed.
+        failed.accepted();
+        assert_eq!(failed.deferred_test(&errors[0]), Some(true));
+        history.reset();
+        for _ in 0..4 {
+            assert_eq!(
+                history.current_mut(false).deferred_test(&errors[1]),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn vsif_cleanup_survives_failed_frame_preparation_and_submission() {
+        use super::{DrmError, GbmFrameError, HdrSignal, HdrVsifRecovery, SubmissionRetry};
+
+        let sdr = Default::default();
+        let hdr = hdr_connector_color_state(
+            Some(display_hdr_metadata(&EdidHdrInfo::default())),
+            HdrSignal::Hdr10,
+            None,
+            None,
+        );
+        let mut recovery = HdrVsifRecovery::default();
+        assert!(recovery.begin(true, sdr, hdr));
+        let neutral = recovery.target(hdr).unwrap();
+        assert!(recovery.applied(neutral, neutral));
+        assert_eq!(recovery.failed(hdr, neutral), Some(hdr));
+        let clear = recovery.target(hdr).unwrap();
+        assert_eq!(clear, sdr);
+        let mut retry = SubmissionRetry::armed();
+        let errors = [
+            GbmFrameError::Allocator(std::io::Error::from_raw_os_error(libc::ENOMEM)),
+            GbmFrameError::FramebufferExport(
+                super::GbmError::Import(std::io::Error::from_raw_os_error(libc::ENOMEM)).into(),
+            ),
+            GbmFrameError::DrmError(DrmError::DeviceInactive),
+        ];
+        for (i, err) in errors.iter().cycle().take(10).enumerate() {
+            assert_eq!(
+                color_frame_failure(
+                    neutral,
+                    clear,
+                    true,
+                    false,
+                    recovery.in_progress(),
+                    LldvAttempt::Explicit,
+                    err,
+                ),
+                ColorFrameFailure::Defer
+            );
+            assert_eq!(retry.retry_render(), i < 4);
+            assert!(!recovery.applied(neutral, clear));
+            assert!(!recovery.applied(neutral, neutral));
+        }
+        // A new damage event can complete cleanup after automatic retries stop.
+        assert_eq!(recovery.target(hdr), Some(clear));
+        assert!(recovery.applied(clear, clear));
+        assert!(!recovery.in_progress());
+        assert!(!recovery.applied(clear, clear));
     }
 
     #[test]

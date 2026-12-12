@@ -79,30 +79,29 @@ impl HdrVsifRecovery {
         }
     }
 
-    /// Observe accepted DRM state. Matching pending alone is never sufficient.
-    /// Returns whether another redraw is needed to finish the transition.
+    /// Request one follow-up redraw when a commit advances the sequence.
+    /// An unchanged phase must not bypass the retry limit on a failed step.
     pub(super) fn applied(
         &mut self,
         current: ConnectorColorState,
         pending: ConnectorColorState,
     ) -> bool {
-        if current == pending {
-            match self.phase {
-                Phase::Prime { neutral, .. } if current == neutral => {
-                    self.phase = Phase::Retry { staged: None };
-                }
-                Phase::Retry {
-                    staged: Some(target),
-                }
-                | Phase::Clear(target)
-                    if current == target =>
-                {
-                    self.phase = Phase::Idle;
-                }
-                _ => (),
-            }
+        if current != pending {
+            return false;
         }
-        self.in_progress()
+        self.phase = match self.phase {
+            Phase::Prime { neutral, .. } if current == neutral => Phase::Retry { staged: None },
+            Phase::Retry {
+                staged: Some(target),
+            }
+            | Phase::Clear(target)
+                if current == target =>
+            {
+                Phase::Idle
+            }
+            _ => return false,
+        };
+        true
     }
 
     /// A permanent failure of either TEST_ONLY or a real frame cancels the
@@ -197,12 +196,16 @@ mod tests {
         assert_eq!(neutral.max_bpc, Some(10));
         assert_eq!(neutral.hdmi_vsif.unwrap().as_bytes(), &[3, 12, 0, 0]);
         recovery.staged(neutral);
-        assert!(recovery.applied(sdr, neutral)); // TEST_ONLY or deferred queue.
+        assert!(!recovery.applied(sdr, neutral)); // TEST_ONLY or deferred queue.
+        assert!(recovery.in_progress());
         assert_eq!(recovery.target(hdr), Some(neutral));
         assert!(recovery.applied(neutral, neutral)); // Schedule HDR redraw.
+        assert!(!recovery.applied(neutral, neutral)); // Same commit observed at vblank.
         assert_eq!(recovery.target(hdr), Some(hdr));
         recovery.staged(hdr);
-        assert!(recovery.applied(neutral, hdr)); // HDR not yet committed.
+        assert!(!recovery.applied(neutral, hdr)); // HDR not yet committed.
+        assert!(recovery.applied(hdr, hdr));
+        assert!(!recovery.in_progress());
         assert!(!recovery.applied(hdr, hdr));
         assert!(!recovery.begin(true, sdr, hdr)); // Budget remains consumed.
     }
@@ -227,7 +230,8 @@ mod tests {
             recovery.applied(neutral, neutral);
             assert_eq!(recovery.target(latest), Some(latest));
             recovery.staged(latest);
-            assert!(!recovery.applied(latest, latest));
+            assert!(recovery.applied(latest, latest));
+            assert!(!recovery.in_progress());
         }
     }
 
@@ -239,13 +243,15 @@ mod tests {
         let neutral = recovery.target(hdr10()).unwrap();
         assert!(recovery.applied(neutral, neutral));
         recovery.staged(ll_dv());
-        assert!(recovery.applied(neutral, ll_dv()));
+        assert!(!recovery.applied(neutral, ll_dv()));
         // Rollback cancels pending LLDV without consuming the HDR10 retry.
-        assert!(recovery.applied(neutral, neutral));
+        assert!(!recovery.applied(neutral, neutral));
+        assert!(recovery.in_progress());
         assert_eq!(recovery.target(hdr10()), Some(hdr10()));
         recovery.staged(hdr10());
-        assert!(recovery.applied(neutral, hdr10()));
-        assert!(!recovery.applied(hdr10(), hdr10()));
+        assert!(!recovery.applied(neutral, hdr10()));
+        assert!(recovery.applied(hdr10(), hdr10()));
+        assert!(!recovery.in_progress());
         assert!(!recovery.begin(true, sdr, hdr10()));
     }
 
@@ -267,8 +273,10 @@ mod tests {
             assert_eq!(recovery.failed(pending, current), Some(hdr));
             assert_eq!(recovery.target(hdr), Some(sdr));
             // Even if current is already SDR, pending must be cancelled first.
-            assert!(recovery.applied(current, pending));
-            assert!(!recovery.applied(sdr, sdr));
+            assert!(!recovery.applied(current, pending));
+            assert!(recovery.in_progress());
+            assert!(recovery.applied(sdr, sdr));
+            assert!(!recovery.in_progress());
             recovery.config_changed();
             assert!(!recovery.begin(true, sdr, hdr));
         }
