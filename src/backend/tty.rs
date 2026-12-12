@@ -428,6 +428,8 @@ struct Surface {
     ll_dv_bpc: Option<u32>,
     /// Remember which LLDV requests failed until the mode or color configuration changes.
     ll_dv_attempt: LldvAttempt,
+    /// Diagnostic for the explicit request that led to automatic LLDV on this mode.
+    ll_dv_link_failure: Option<String>,
     /// NVIDIA's HDMI VSIF property permits a bounded neutral/clear recovery.
     vsif_recovery_supported: bool,
     hdr_vsif_recovery: HdrVsifRecovery,
@@ -2111,6 +2113,7 @@ impl Tty {
             ll_dv_primaries: dolby_vision.and_then(|dv| target_primaries(dv.primaries)),
             ll_dv_bpc,
             ll_dv_attempt: LldvAttempt::Explicit,
+            ll_dv_link_failure: None,
             vsif_recovery_supported,
             hdr_vsif_recovery: HdrVsifRecovery::default(),
             color_update_deferred: false,
@@ -2578,6 +2581,7 @@ impl Tty {
                     hdr10_rejected: surface.failed_color_state.and_then(connector_hdr_signal)
                         == Some(niri_ipc::OutputHdrSignal::Hdr10),
                     ll_dv_rejected: surface.ll_dv_attempt == LldvAttempt::Hdr10,
+                    ll_dv_link_failure: surface.ll_dv_link_failure.as_deref(),
                     vsif_supported: surface.vsif_recovery_supported,
                     ll_dv_bpc: surface.ll_dv_bpc,
                 }
@@ -3718,6 +3722,7 @@ impl Tty {
                     surface.color_config = color_config;
                     surface.failed_color_state = None;
                     surface.ll_dv_attempt = LldvAttempt::Explicit;
+                    surface.ll_dv_link_failure = None;
                     surface.hdr_vsif_recovery.config_changed();
                 }
 
@@ -4887,7 +4892,7 @@ fn connector_hdr_signal(state: ConnectorColorState) -> Option<niri_ipc::OutputHd
 }
 
 /// Inputs to render-status that can be inspected without a DRM device.
-struct HdrRenderStatus {
+struct HdrRenderStatus<'a> {
     current: Option<ConnectorColorState>,
     transition_pending: bool,
     format: Fourcc,
@@ -4896,11 +4901,12 @@ struct HdrRenderStatus {
     hdr_supported: bool,
     hdr10_rejected: bool,
     ll_dv_rejected: bool,
+    ll_dv_link_failure: Option<&'a str>,
     vsif_supported: bool,
     ll_dv_bpc: Option<u32>,
 }
 
-impl HdrRenderStatus {
+impl HdrRenderStatus<'_> {
     fn to_ipc(
         &self,
         requested: Option<&niri_config::output::Hdr>,
@@ -4936,6 +4942,15 @@ impl HdrRenderStatus {
                 Some(_) => niri_ipc::OutputHdmiLinkMode::Explicit,
                 None => niri_ipc::OutputHdmiLinkMode::Automatic,
             }),
+            hdmi_link_fallback_reason: self
+                .ll_dv_link_failure
+                .filter(|_| {
+                    ll_dv.is_some()
+                        && link.is_none()
+                        && !self.transition_pending
+                        && !self.ll_dv_rejected
+                })
+                .map(str::to_owned),
             hdmi_requested_bpc: link.map(|link| link.bpc),
             hdmi_requested_format: link.map(|link| match link.format {
                 HdmiColorFormat::Rgb => "RGB 4:4:4".to_owned(),
@@ -5069,11 +5084,32 @@ fn restore_accepted_color_state(surface: &mut Surface) -> bool {
     false
 }
 
+fn link_failure_reason(link: HdmiLink, stage: &str, err: &GbmFrameError) -> String {
+    let request = format!("RGB 4:4:4 {} bpc", link.bpc);
+    match err {
+        FrameError::DrmError(DrmError::UnknownProperty { name, .. }) => {
+            format!("{request} unavailable ({name} property or value missing)")
+        }
+        FrameError::DrmError(DrmError::Access(access)) => {
+            format!("{request} failed during {stage} ({})", access.source)
+        }
+        _ => format!("{request} failed during {stage}"),
+    }
+}
+
 /// Both the compositor's TEST_ONLY and the subsequent frame commit can reject a
 /// transition. Consume exactly one step, even for LLDV selected during a VSIF retry.
-fn reject_color_state(surface: &mut Surface, target: ConnectorColorState, invalid: bool) {
+fn reject_color_state(
+    surface: &mut Surface,
+    target: ConnectorColorState,
+    err: &GbmFrameError,
+    stage: &str,
+) {
     let current = surface.compositor.current_color_state();
     if is_ll_dv_state(target) {
+        if let (LldvAttempt::Explicit, Some(link)) = (surface.ll_dv_attempt, target.hdmi_link) {
+            surface.ll_dv_link_failure = Some(link_failure_reason(link, stage, err));
+        }
         surface.ll_dv_attempt.reject(target);
         warn!(
             connector = surface.name.connector,
@@ -5093,7 +5129,7 @@ fn reject_color_state(surface: &mut Surface, target: ConnectorColorState, invali
                 "HDMI VSIF cleanup rejected, holding the last accepted frame"
             );
         }
-    } else if invalid
+    } else if invalid_color_state_error(err)
         && surface
             .hdr_vsif_recovery
             .begin(surface.vsif_recovery_supported, current, target)
@@ -5177,7 +5213,7 @@ fn reconcile_connector_color_state(
                     surface.color_update_deferred = true;
                     return pending == surface.compositor.current_color_state();
                 }
-                reject_color_state(surface, target, invalid_color_state_error(&err));
+                reject_color_state(surface, target, &err, "DRM color test");
                 if !is_ll_dv_state(target) && !surface.hdr_vsif_recovery.in_progress() {
                     return restore_accepted_color_state(surface)
                         && !surface.hdr_vsif_recovery.clearing();
@@ -5251,7 +5287,7 @@ fn recover_after_frame_error(
             }
         }
         ColorFrameFailure::Reject => {
-            reject_color_state(surface, attempted, invalid_color_state_error(err));
+            reject_color_state(surface, attempted, err, "DRM frame commit");
             surface.color_update_deferred = surface.hdr_vsif_recovery.target(attempted).is_some();
             restore_accepted_color_state(surface);
         }
@@ -6206,7 +6242,7 @@ mod tests {
         }
     }
 
-    fn hdr_render_status() -> super::HdrRenderStatus {
+    fn hdr_render_status() -> super::HdrRenderStatus<'static> {
         super::HdrRenderStatus {
             current: None,
             transition_pending: false,
@@ -6219,6 +6255,7 @@ mod tests {
             hdr_supported: true,
             hdr10_rejected: false,
             ll_dv_rejected: false,
+            ll_dv_link_failure: None,
             vsif_supported: true,
             ll_dv_bpc: Some(12),
         }
@@ -6337,15 +6374,51 @@ mod tests {
         let metadata = display_hdr_metadata(&status.edid);
         let explicit = hdr_connector_color_state(Some(metadata), hdr.signal, Some(10), Some(12));
         let hdr10 = hdr_connector_color_state(Some(metadata), HdrSignal::Hdr10, Some(10), None);
+        let reason = "RGB 4:4:4 12 bpc failed during DRM color test";
+        status.ll_dv_link_failure = Some(reason);
+        for other in [None, Some(explicit), Some(hdr10), Some(Default::default())] {
+            status.current = other;
+            assert_eq!(
+                status.to_ipc(Some(&hdr), None).hdmi_link_fallback_reason,
+                None
+            );
+        }
         status.current = Some(LldvAttempt::Automatic.target(explicit, hdr10));
         for pending in [false, true] {
             status.transition_pending = pending;
             let details = status.to_ipc(Some(&hdr), None);
             assert_eq!(details.hdmi_link_mode, Some(OutputHdmiLinkMode::Automatic));
+            assert_eq!(
+                details.hdmi_link_fallback_reason.as_deref(),
+                (!pending).then_some(reason)
+            );
             assert_eq!(details.hdmi_requested_bpc, None);
             assert_eq!(details.hdmi_requested_format, None);
             assert_eq!(details.fallback_reason, None);
         }
+    }
+
+    #[test]
+    fn explicit_link_failure_reports_the_rejected_request() {
+        use smithay::backend::drm::{DrmError, HdmiColorFormat, HdmiLink};
+
+        let link = HdmiLink {
+            format: HdmiColorFormat::Rgb,
+            bpc: 12,
+        };
+        let missing = super::GbmFrameError::DrmError(DrmError::UnknownProperty {
+            name: "NV_CONNECTOR_OUTPUT_BPC",
+            handle: std::num::NonZeroU32::new(1).unwrap(),
+        });
+        assert_eq!(
+            super::link_failure_reason(link, "DRM color test", &missing),
+            "RGB 4:4:4 12 bpc unavailable (NV_CONNECTOR_OUTPUT_BPC property or value missing)"
+        );
+        let error = super::GbmFrameError::DrmError(DrmError::NoPlane);
+        assert_eq!(
+            super::link_failure_reason(link, "DRM frame commit", &error),
+            "RGB 4:4:4 12 bpc failed during DRM frame commit"
+        );
     }
 
     #[test]

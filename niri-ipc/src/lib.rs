@@ -1405,6 +1405,10 @@ pub struct OutputHdrDetails {
     /// HDMI link mode, reported only for committed LLDV. Older replies omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdmi_link_mode: Option<OutputHdmiLinkMode>,
+    /// Why the explicit HDMI request failed when LLDV was accepted with automatic settings.
+    /// Omitted during transitions and when the reason is unknown. The signal remains LLDV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdmi_link_fallback_reason: Option<String>,
     /// Explicit HDMI link depth requested in the committed state, in bits per channel.
     /// The DRM `max bpc` ceiling alone leaves this unset.
     pub hdmi_requested_bpc: Option<u32>,
@@ -2439,6 +2443,7 @@ mod tests {
         assert_eq!(details.linear_blending_requested, None);
         assert_eq!(details.linear_blending_active, None);
         assert_eq!(details.hdmi_link_mode, None);
+        assert_eq!(details.hdmi_link_fallback_reason, None);
         assert_eq!(serde_json::to_value(status).unwrap(), wire);
     }
 
@@ -2446,23 +2451,33 @@ mod tests {
     fn render_status_hdmi_link_mode_roundtrip() {
         use OutputHdmiLinkMode::{Automatic, Explicit};
 
-        for (mode, name, bpc, format) in [
-            (Explicit, "explicit", Some(12), Some("RGB 4:4:4")),
-            (Automatic, "automatic", None, None),
+        for (mode, name, bpc, format, reason) in [
+            (Explicit, "explicit", Some(12), Some("RGB 4:4:4"), None),
+            (
+                Automatic,
+                "automatic",
+                None,
+                None,
+                Some("Explicit link rejected"),
+            ),
         ] {
             let wire = serde_json::json!({
                 "framebuffer_format": "Xrgb2101010",
                 "hdmi_link_mode": name,
+                "hdmi_link_fallback_reason": reason,
                 "hdmi_requested_bpc": bpc,
                 "hdmi_requested_format": format,
             });
             let details: OutputHdrDetails = serde_json::from_value(wire).unwrap();
             assert_eq!(details.hdmi_link_mode, Some(mode));
+            assert_eq!(details.hdmi_link_fallback_reason.as_deref(), reason);
             assert_eq!(details.hdmi_requested_bpc, bpc);
             assert_eq!(details.hdmi_requested_format.as_deref(), format);
+            let encoded = serde_json::to_value(details).unwrap();
+            assert_eq!(encoded["hdmi_link_mode"], name);
             assert_eq!(
-                serde_json::to_value(details).unwrap()["hdmi_link_mode"],
-                name
+                encoded.get("hdmi_link_fallback_reason"),
+                reason.map(serde_json::Value::from).as_ref()
             );
         }
     }

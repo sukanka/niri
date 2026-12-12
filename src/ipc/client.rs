@@ -705,6 +705,9 @@ fn format_render_status(output: &OutputRenderStatus) -> String {
                 }
             }
             writeln!(text).unwrap();
+            if let Some(reason) = &details.hdmi_link_fallback_reason {
+                writeln!(text, "  HDMI link fallback: {reason}").unwrap();
+            }
             writeln!(
                 text,
                 "  Physical HDMI signal, format and bit depth: unknown"
@@ -1075,6 +1078,7 @@ mod tests {
                 edid_peak_luminance: Some(800),
                 dolby_vision_peak_luminance: Some(1200),
                 hdmi_link_mode: Some(niri_ipc::OutputHdmiLinkMode::Explicit),
+                hdmi_link_fallback_reason: None,
                 hdmi_requested_bpc: Some(12),
                 hdmi_requested_format: Some("RGB 4:4:4".to_owned()),
                 fallback_reason: None,
@@ -1129,6 +1133,16 @@ mod tests {
         let text = format_render_status(&status);
         assert!(text.contains("  Committed HDMI request: automatic\n"));
         assert!(text.contains("  Physical HDMI signal, format and bit depth: unknown\n"));
+        assert!(!text.contains("HDMI link fallback"));
+        status
+            .hdr_details
+            .as_mut()
+            .unwrap()
+            .hdmi_link_fallback_reason =
+            Some("RGB 4:4:4 12 bpc failed during DRM color test".into());
+        let text = format_render_status(&status);
+        assert!(text.contains("HDMI link fallback: RGB 4:4:4 12 bpc failed during DRM color test"));
+        assert!(!text.contains("HDR fallback"));
     }
 
     #[test]
