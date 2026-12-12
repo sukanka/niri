@@ -264,6 +264,48 @@ local function playing_dv()
     return p
 end
 
+-- A stale windows reply can still match the cached ID and content. No more
+-- display events are guaranteed after a remap on the same output.
+for _, trigger in ipairs({"next file", "recreate VO"}) do
+    p = playing_dv()
+    if trigger == "next file" then
+        p.events.on_unload()
+        p.events["start-file"]()
+        p.loaded()
+    else
+        p.property("vo-configured", false)
+        p.property("vo-configured", true)
+    end
+    assert(p.step() and p.queries == 2) -- snapshot of 17
+    p.windows, p.target = {replacement}, "18"
+    p.expect("dolby-vision dolby-vision", 0.5)
+    assert(p.queries == 3)
+    for _ = 1, 10 do
+        p.events["playback-restart"]()
+        p.video(hdr, dv)
+        p.expect("dolby-vision dolby-vision")
+    end
+    assert(p.queries == 3)
+end
+
+-- For the same mapping and type there is only one bounded confirmation read.
+p = playing_dv()
+p.events["start-file"]()
+p.loaded()
+p.expect("dolby-vision")
+assert(p.queries == 3)
+
+-- The old ID expires between a successful lookup and the IPC action.
+p = playing_dv()
+p.video(hdr)
+assert(p.step() and p.queries == 2)
+p.status = 1
+assert(p.step()) -- the action on 17 fails
+p.status = 0
+p.windows, p.target = {replacement}, "18"
+p.expect("dolby-vision hdr10 hdr10")
+assert(p.queries == 3)
+
 -- A short dropout, including recovery just before expiry, keeps the signal.
 p = playing_dv()
 p.video(nil)

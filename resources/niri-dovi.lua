@@ -115,7 +115,16 @@ local function send()
             window, applied = nil, nil
             return done(true)
         end
-        if id == window and hint == applied then return done(true) end
+        if id == window and hint == applied then
+            -- The first snapshot after a file or mapping change may predate
+            -- unmap. Confirm once without rewriting an unchanged window.
+            if not job.confirming then
+                job.confirming = true
+                retry = mp.add_timeout(delays[1], send)
+                return
+            end
+            return done(true)
+        end
 
         window, applied = id, nil
         run(action(id, hint), function(reply)
