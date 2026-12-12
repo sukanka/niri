@@ -83,18 +83,17 @@ fn tonemap_curve_v(input_range: f64, output_range: f64) -> f64 {
     (output_range * (1. + input_range) - input_range) / (input_range * input_range)
 }
 
-/// The peak luminance in cd/m² an output can represent, for tone mapping decisions.
-///
-/// HDR outputs peak at the sink's EDID desired-content-max-luminance; without that
-/// information the PQ ceiling is used, which disables tone mapping (the sink then maps
-/// internally, as before). SDR outputs peak at the reference white: everything brighter is
-/// HDR headroom the signal cannot carry.
+/// Fallback display target in cd/m² when neither EDID nor configuration supplies one.
+pub const DEFAULT_HDR_PEAK_LUMINANCE: u16 = 500;
+
+/// HDR rendering, captures and output descriptions share the same display peak.
+/// SDR outputs peak at the reference white.
 pub fn output_peak_luminance(blend_hdr: bool, reference_luminance: f64, edid_max: u16) -> f64 {
     if blend_hdr {
         if edid_max > 0 {
             f64::from(edid_max)
         } else {
-            10000.
+            f64::from(DEFAULT_HDR_PEAK_LUMINANCE)
         }
     } else {
         reference_luminance
@@ -803,6 +802,9 @@ impl FrameBlendState {
         );
 
         ColorBlendParams {
+            linear_target: 0.,
+            encode_pq: 0.,
+            hlg_scale: 0.,
             hdr_pq: if sdr_to_hdr { 1.0 } else { 0.0 },
             ref_lum_scale: scale,
             hdr_ref_scale,

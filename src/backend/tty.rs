@@ -29,7 +29,7 @@ use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
     ColorOpKind, ColorPipeline, Colorspace, ConnectorColorState, CtaCoordinate, DrmDevice,
     DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, Eotf,
-    HdmiVsifMetadata, HdrOutputMetadata, NodeType, VrrSupport,
+    HdmiColorFormat, HdmiLink, HdmiVsifMetadata, HdrOutputMetadata, NodeType, VrrSupport,
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
@@ -75,6 +75,7 @@ use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
 };
 use smithay::wayland::presentation::Refresh;
+use smithay_drm_extras::display_info::DolbyVisionCapabilities;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -411,8 +412,9 @@ struct Surface {
     /// `Colorspace` (with BT2020_RGB) and `HDR_OUTPUT_METADATA` properties, and the sink's EDID
     /// advertises the PQ EOTF.
     hdr_supported: bool,
-    /// Preferred 4:4:4 bit depth from a supported DV V2 sink on an HDMI VSIF connector.
-    /// This is a capability/request, not a measurement of the HDMI link's bit depth.
+    /// Keep the DV target separate from the static HDR10 EDID, including during fallback.
+    dolby_vision: Option<DolbyVisionCapabilities>,
+    /// Explicit RGB link depth for LLDV on this connector and compositor format.
     ll_dv_bpc: Option<u32>,
     /// Stop retrying a rejected LLDV state until output configuration changes or recreation.
     ll_dv_rejected: bool,
@@ -421,6 +423,13 @@ struct Surface {
     hdr_vsif_recovery: HdrVsifRecovery,
     /// A previously prepared frame must keep the colour state it was rendered for.
     color_update_deferred: bool,
+    /// A real commit failed and restoring the last accepted state is temporarily busy.
+    retry_color_restore: bool,
+    /// Connector rescans also run output configuration reconciliation.
+    color_config: (
+        Option<niri_config::output::Hdr>,
+        Option<niri_config::output::MaxBpc>,
+    ),
     /// HDR capabilities parsed from the sink's EDID.
     edid_hdr: EdidHdrInfo,
     /// Valid range of the connector's `max bpc` property, if it has one.
@@ -526,6 +535,8 @@ pub struct SurfaceDmabufFeedback {
     pub r#async: DmabufFeedback,
 }
 
+use crate::render_helpers::blend::DEFAULT_HDR_PEAK_LUMINANCE;
+
 /// HDR capabilities of the connected sink, parsed from its EDID (CTA HDR static metadata and
 /// colorimetry blocks).
 #[derive(Debug, Clone, Copy, Default)]
@@ -557,18 +568,60 @@ impl EdidHdrInfo {
         }
     }
 
-    /// Applies the `peak-luminance` override from the output's HDR config, if any.
+    /// Only a staged LLDV frame uses the DV target. Keep the static EDID intact for
+    /// HDR10 metadata, including when a switch fails in either direction.
+    fn for_frame(
+        mut self,
+        staged: ConnectorColorState,
+        dolby_vision: Option<DolbyVisionCapabilities>,
+        peak_luminance: Option<f64>,
+    ) -> Self {
+        if let Some(dv) = dolby_vision.filter(|_| is_ll_dv_state(staged)) {
+            let max = dv.target_max_luminance;
+            let min = dv.target_min_luminance * 10_000.;
+            // Reject malformed targets before converting to CTA units. In particular a
+            // saturating float cast could otherwise turn infinity into a plausible value.
+            if (1.0..=10_000.0).contains(&max)
+                && (0.0..=65_535.0).contains(&min)
+                && dv.target_min_luminance < max
+                && min.round() < max.round() * 10_000.
+            {
+                self.min_luminance = min.round() as u16;
+                self.max_luminance = max.round() as u16;
+            }
+        }
+        self.with_peak_luminance(peak_luminance)
+    }
+
+    /// Resolve the peak before capping the frame average so a user override can raise
+    /// a DV target without losing the display's original frame-average capability.
     fn with_peak_luminance(self, peak_luminance: Option<f64>) -> Self {
-        let Some(peak) = peak_luminance else {
-            return self;
-        };
+        let peak = peak_luminance
+            .filter(|peak| (1.0..=10_000.0).contains(peak))
+            .unwrap_or_else(|| f64::from(self.peak_luminance()));
         let (max_luminance, max_frame_avg_luminance) =
             override_peak_luminance(peak, self.max_frame_avg_luminance);
         Self {
+            min_luminance: valid_min_luminance(self.min_luminance, max_luminance),
             max_luminance,
             max_frame_avg_luminance,
             ..self
         }
+    }
+
+    fn peak_luminance(self) -> u16 {
+        match self.max_luminance {
+            0 => DEFAULT_HDR_PEAK_LUMINANCE,
+            peak => peak.min(10000),
+        }
+    }
+}
+
+fn valid_min_luminance(min: u16, max: u16) -> u16 {
+    if u32::from(min) < u32::from(max) * 10000 {
+        min
+    } else {
+        0
     }
 }
 
@@ -1569,14 +1622,7 @@ impl Tty {
             .as_ref()
             .map(|hdr| hdr.signal)
             .unwrap_or_default();
-        let mut ll_dv_bpc = ll_dv_output_bpc(
-            hdr_supported && connector.interface() == connector::Interface::HDMIA && supports_vsif,
-            dolby_vision,
-            &max_bpc_range,
-        );
-        if hdr_force_8bit(self.config.borrow().debug.disable_10bit_output) {
-            ll_dv_bpc = None;
-        }
+
         debug!(
             supports_bt2020,
             supports_hdr_metadata,
@@ -1585,18 +1631,8 @@ impl Tty {
             ?max_bpc_range,
             supports_vsif,
             ?dolby_vision,
-            ?ll_dv_bpc,
             "connector color capabilities"
         );
-        if hdr_signal == HdrSignal::LowLatencyDolbyVision {
-            if ll_dv_bpc.is_none() {
-                warn!(connector = connector_name,
-                    "LLDV requires HDR, HDMI VSIF, DV V2 low-latency 4:4:4 support and a 10-bit framebuffer; falling back to HDR10");
-            } else {
-                warn!(connector = connector_name, ?ll_dv_bpc,
-                    "experimental LLDV signalling enabled; HDMI wire encoding, quantization and bit depth are not verified");
-            }
-        }
         if config.hdr.is_some() && !hdr_supported {
             warn!(
                 "output {connector_name}: hdr is enabled in the config, but the driver or \
@@ -1994,16 +2030,20 @@ impl Tty {
 
         // Only stage LLDV after a usable 10-bit compositor has been selected. Failed LLDV
         // validation leaves the successfully tested fallback staged for the first real frame.
+        let vsif_recovery_supported =
+            supports_vsif && connector.interface() == connector::Interface::HDMIA;
+        let ll_dv_bpc = ll_dv_output_bpc(
+            hdr_supported && vsif_recovery_supported,
+            compositor.format(),
+            dolby_vision,
+            &max_bpc_range,
+        );
         let mut ll_dv_rejected = false;
-        if !HDR_TEN_BIT_COLOR_FORMATS.contains(&compositor.format()) {
-            ll_dv_bpc = None;
-            if hdr_signal == HdrSignal::LowLatencyDolbyVision {
-                warn!(
-                    connector = connector_name,
-                    "8-bit framebuffer selected; using HDR10 instead of LLDV"
-                );
-            }
-        } else if ll_dv_bpc.is_some() && hdr_signal == HdrSignal::LowLatencyDolbyVision {
+        if hdr_signal == HdrSignal::LowLatencyDolbyVision && ll_dv_bpc.is_none() {
+            warn!(connector = connector_name, format = ?compositor.format(),
+                "LLDV requires PQ, HDMI VSIF, DV V2 HDMI low-latency RGB 10/12-bit support and a 10-bit framebuffer, falling back to HDR10");
+        } else if hdr_signal == HdrSignal::LowLatencyDolbyVision && is_hdr_color_state(color_state)
+        {
             let final_state = initial_connector_color_state(
                 &config,
                 hdr_supported,
@@ -2067,12 +2107,14 @@ impl Tty {
             name: output_name,
             connector: connector.handle(),
             hdr_supported,
+            dolby_vision,
             ll_dv_bpc,
             ll_dv_rejected,
-            vsif_recovery_supported: supports_vsif
-                && connector.interface() == connector::Interface::HDMIA,
+            vsif_recovery_supported,
             hdr_vsif_recovery: HdrVsifRecovery::default(),
             color_update_deferred: false,
+            retry_color_restore: false,
+            color_config: (config.hdr, config.max_bpc),
             edid_hdr,
             max_bpc_range,
             wants_10bit_formats,
@@ -2297,7 +2339,12 @@ impl Tty {
                 }
             };
 
-        // Mark the last frame as submitted.
+        // Only the queued frame can be newly committed here. The frame whose vblank
+        // we're processing has already been accepted. Snapshot before Smithay dequeues it.
+        let queued_color = surface
+            .compositor
+            .queued_frame()
+            .map(|_| surface.compositor.pending_color_state());
         match surface.compositor.frame_submitted() {
             Ok(FrameData {
                 presentation_feedbacks: mut feedback,
@@ -2340,10 +2387,9 @@ impl Tty {
             }
             Err(FrameError::EmptyFrame) => (),
             Err(err) => {
-                if let FrameError::DrmError(drm_err) = &err {
-                    redraw_needed |= reject_ll_dv_after_drm_error(surface, drm_err);
+                if let Some(attempted) = queued_color {
+                    recover_after_frame_error(surface, attempted, &err);
                 }
-                redraw_needed |= recover_after_frame_error(surface, &err);
                 let err: SwapBuffersError = err.into();
                 warn!("error marking frame as submitted: {err:?}");
             }
@@ -2632,12 +2678,11 @@ impl Tty {
             let ll_dv_bpc = (!surface.ll_dv_rejected)
                 .then_some(surface.ll_dv_bpc)
                 .flatten();
-            let edid_hdr = surface.edid_hdr.with_peak_luminance(
-                hdr_config
-                    .as_ref()
-                    .and_then(|h| h.peak_luminance)
-                    .map(|v| v.0),
-            );
+            let peak = hdr_config
+                .as_ref()
+                .and_then(|h| h.peak_luminance)
+                .map(|v| v.0);
+            let hdr10_edid = surface.edid_hdr.with_peak_luminance(peak);
             let hdr_allowed = hdr_config.is_some() && surface.hdr_supported;
             let max_bpc = output_config
                 .map(|o| effective_max_bpc(o, &surface.max_bpc_range))
@@ -2646,7 +2691,7 @@ impl Tty {
             let reference_luminance = hdr_config
                 .as_ref()
                 .and_then(|h| h.reference_luminance)
-                .map(|v| v.0)
+                .map(|v| v.0.round().clamp(1., 10000.))
                 .unwrap_or(DEFAULT_REFERENCE_LUMINANCE);
             drop(config);
 
@@ -2671,11 +2716,11 @@ impl Tty {
                     Some(metadata) if !always_on && pending.colorspace == Colorspace::Bt2020Rgb => {
                         metadata
                     }
-                    _ if always_on => display_hdr_metadata(&edid_hdr),
+                    _ if always_on => display_hdr_metadata(&hdr10_edid),
                     _ => hdr_desc
                         .as_ref()
-                        .map(|desc| build_hdr_metadata(desc, &edid_hdr))
-                        .unwrap_or_else(|| display_hdr_metadata(&edid_hdr)),
+                        .map(|desc| build_hdr_metadata(desc, &hdr10_edid))
+                        .unwrap_or_else(|| display_hdr_metadata(&hdr10_edid)),
                 };
                 Some(hdr_metadata)
             } else {
@@ -2686,8 +2731,11 @@ impl Tty {
 
             let fallback = hdr_connector_color_state(hdr_metadata, HdrSignal::Hdr10, max_bpc, None);
             if !reconcile_connector_color_state(surface, desired, fallback) {
-                // Cleanup itself failed permanently. Keep the last accepted frame until
-                // configuration or device state changes, rather than resubmitting bad state.
+                // Never submit pixels under a rejected pending state. Transient failures
+                // need a timer even when the desktop has no other damage.
+                if surface.color_update_deferred {
+                    queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+                }
                 return rv;
             }
 
@@ -2698,7 +2746,9 @@ impl Tty {
                 is_hdr_color_state(staged),
                 is_ll_dv_state(staged),
                 reference_luminance,
-                edid_hdr,
+                surface
+                    .edid_hdr
+                    .for_frame(staged, surface.dolby_vision, peak),
             )
         };
 
@@ -2893,7 +2943,7 @@ impl Tty {
         };
 
         // Hand them over to the DRM.
-        let mut retry_hdr_fallback = false;
+        let attempted = surface.compositor.pending_color_state();
         set_frame_blend_tty(&mut renderer, blend);
         let drm_compositor = &mut surface.compositor;
         let render_frame_result = drm_compositor.render_frame::<_, _>(
@@ -3013,10 +3063,7 @@ impl Tty {
                             return RenderResult::Submitted;
                         }
                         Err(err) => {
-                            if let FrameError::DrmError(drm_err) = &err {
-                                retry_hdr_fallback = reject_ll_dv_after_drm_error(surface, drm_err);
-                            }
-                            retry_hdr_fallback |= recover_after_frame_error(surface, &err);
+                            recover_after_frame_error(surface, attempted, &err);
                             warn!("error queueing frame: {err:?}");
                         }
                     }
@@ -3030,11 +3077,8 @@ impl Tty {
                 }
             }
             Err(err) => {
-                if let RenderFrameError::PrepareFrame(FrameError::DrmError(drm_err)) = &err {
-                    retry_hdr_fallback = reject_ll_dv_after_drm_error(surface, drm_err);
-                }
                 if let RenderFrameError::PrepareFrame(err) = &err {
-                    retry_hdr_fallback |= recover_after_frame_error(surface, err);
+                    recover_after_frame_error(surface, attempted, err);
                 }
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
@@ -3044,14 +3088,9 @@ impl Tty {
         // We're not expecting a vblank right after this.
         drop(surface.vblank_frame.take());
 
-        // Queue a timer to fire at the predicted vblank time.
+        // The timer also drives deferred color transitions. An immediate redraw here can
+        // spin on a busy swapchain when no pixels changed.
         queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
-        if retry_hdr_fallback
-            || surface.hdr_vsif_recovery.in_progress()
-            || surface.color_update_deferred
-        {
-            niri.queue_redraw(output);
-        }
 
         rv
     }
@@ -3357,6 +3396,7 @@ impl Tty {
                     surface.hdr_vsif_recovery.device_reset();
                     surface.failed_color_state = None;
                     surface.color_update_deferred = false;
+                    surface.retry_color_restore = false;
                 }
             }
         }
@@ -3599,14 +3639,16 @@ impl Tty {
                     },
                 };
 
-                // max-bpc and hdr changes flow through the render loop's color state
-                // reconciliation; give a previously rejected state another chance with the
-                // new config.
-                surface.failed_color_state = None;
-                surface.ll_dv_rejected = false;
-                surface.hdr_vsif_recovery.config_changed();
-
+                // A DRM hotplug notification can follow a commit. Only reopen the retry
+                // budget when the configuration for this output actually changed.
                 let change_mode = surface.compositor.pending_mode() != mode;
+                let color_config = (config.hdr.clone(), config.max_bpc);
+                if change_mode || surface.color_config != color_config {
+                    surface.color_config = color_config;
+                    surface.failed_color_state = None;
+                    surface.ll_dv_rejected = false;
+                    surface.hdr_vsif_recovery.config_changed();
+                }
 
                 let vrr_enabled = surface.compositor.vrr_enabled();
                 let output = niri
@@ -4612,15 +4654,23 @@ fn initial_connector_color_state(
     )
 }
 
-/// The minimum advertised 4:4:4 bit depth for the experimental low-latency path.
-/// A missing max-bpc property leaves link negotiation to the driver; this does not
-/// certify the actual HDMI encoding, quantization range or bits per component.
+/// Prefer the lowest advertised RGB depth that can carry our ten-bit buffer. Standard
+/// `max bpc` is only a ceiling. Smithay must also validate the explicit HDMI link request.
 fn ll_dv_output_bpc(
     connector_supported: bool,
-    capabilities: Option<smithay_drm_extras::display_info::DolbyVisionCapabilities>,
+    format: Fourcc,
+    capabilities: Option<DolbyVisionCapabilities>,
     range: &Option<RangeInclusive<u32>>,
 ) -> Option<u32> {
-    let caps = capabilities.filter(|caps| connector_supported && caps.supports_low_latency)?;
+    let caps = capabilities?;
+    if !connector_supported
+        || !HDR_TEN_BIT_COLOR_FORMATS.contains(&format)
+        || caps.version != 2
+        || !caps.supports_low_latency
+        || !caps.supports_low_latency_hdmi
+    {
+        return None;
+    }
     let bpc = if caps.supports_444_10bit {
         10
     } else if caps.supports_444_12bit {
@@ -4649,11 +4699,15 @@ fn hdr_connector_color_state(
         };
     };
     if signal == HdrSignal::LowLatencyDolbyVision {
-        if let Some(required_bpc) = ll_dv_bpc {
+        if let Some(required_bpc @ (10 | 12)) = ll_dv_bpc {
             return ConnectorColorState {
                 colorspace: Colorspace::Bt2020Rgb,
                 hdr_metadata: None,
                 hdmi_vsif: Some(HdmiVsifMetadata::low_latency_dolby_vision()),
+                hdmi_link: Some(HdmiLink {
+                    format: HdmiColorFormat::Rgb,
+                    bpc: required_bpc,
+                }),
                 max_bpc: max_bpc.map(|bpc| bpc.max(required_bpc)),
             };
         }
@@ -4662,11 +4716,21 @@ fn hdr_connector_color_state(
         colorspace: Colorspace::Bt2020Rgb,
         hdr_metadata: Some(metadata),
         hdmi_vsif: None,
+        hdmi_link: None,
         max_bpc,
     }
 }
 
 fn is_ll_dv_state(state: ConnectorColorState) -> bool {
+    if !matches!(
+        state.hdmi_link,
+        Some(HdmiLink {
+            format: HdmiColorFormat::Rgb,
+            bpc: 10 | 12
+        })
+    ) {
+        return false;
+    }
     state.hdmi_vsif.is_some_and(|vsif| {
         let bytes = vsif.as_bytes();
         bytes.len() >= 4 && bytes[..3] == [0x46, 0xd0, 0] && bytes[3] & 3 == 3
@@ -4756,6 +4820,68 @@ fn advance_vsif_recovery(surface: &mut Surface) -> bool {
     active
 }
 
+/// `reset_buffers` invalidates the rendered pixels but leaves the connector's pending
+/// state intact. Cancel it explicitly before the next frame can reuse it.
+fn restore_accepted_color_state(surface: &mut Surface) -> bool {
+    surface.retry_color_restore = false;
+    let current = surface.compositor.current_color_state();
+    if surface.compositor.pending_color_state() == current {
+        return true;
+    }
+    if surface.compositor.queued_frame().is_some() {
+        surface.retry_color_restore = true;
+    } else if let Err(err) = surface.compositor.use_color_state(current) {
+        surface.retry_color_restore = temporary_color_state_error(&err);
+        warn!(
+            connector = surface.name.connector,
+            ?current,
+            "could not restore the accepted connector color state: {err:?}"
+        );
+    } else {
+        return true;
+    }
+    surface.color_update_deferred |= surface.retry_color_restore;
+    false
+}
+
+/// Both the compositor's TEST_ONLY and the subsequent frame commit can reject a
+/// transition. Consume exactly one step, even for LLDV selected during a VSIF retry.
+fn reject_color_state(surface: &mut Surface, target: ConnectorColorState, invalid: bool) {
+    let current = surface.compositor.current_color_state();
+    if is_ll_dv_state(target) {
+        surface.ll_dv_rejected = true;
+        warn!(
+            connector = surface.name.connector,
+            "LLDV rejected, falling back to HDR10 until the output configuration changes"
+        );
+    } else if surface.hdr_vsif_recovery.in_progress() {
+        if let Some(failed) = surface.hdr_vsif_recovery.failed(target, current) {
+            surface.failed_color_state = Some(failed);
+            warn!(
+                connector = surface.name.connector,
+                "HDMI VSIF recovery failed, clearing the temporary signal with SDR"
+            );
+        } else {
+            warn!(
+                connector = surface.name.connector,
+                "HDMI VSIF cleanup rejected, holding the last accepted frame"
+            );
+        }
+    } else if invalid
+        && surface
+            .hdr_vsif_recovery
+            .begin(surface.vsif_recovery_supported, current, target)
+    {
+        surface.failed_color_state = None;
+        warn!(connector = surface.name.connector,
+            "HDR10 rejected with VSIF cleared, trying one neutral SDR frame to refresh the NVIDIA cache");
+    } else {
+        surface.failed_color_state = Some(target);
+    }
+    surface.compositor.reset_buffers();
+    surface.last_blend = None;
+}
+
 /// Stage one color transition per frame. A neutral HDMI VSIF must be committed
 /// before the following request clears it: repeating VSIF=None alone cannot
 /// refresh NVIDIA's stale per-CRTC cache after a detached connector cleared it.
@@ -4765,6 +4891,12 @@ fn reconcile_connector_color_state(
     hdr10_fallback: ConnectorColorState,
 ) -> bool {
     surface.color_update_deferred = false;
+    if surface.retry_color_restore {
+        restore_accepted_color_state(surface);
+        if surface.color_update_deferred {
+            return false;
+        }
+    }
     // A single call may choose LLDV fallback, start a neutral transition, or
     // cancel a failed transition. Real commits always remain in the frame path.
     for _ in 0..4 {
@@ -4772,13 +4904,14 @@ fn reconcile_connector_color_state(
         let Some(target) = surface.hdr_vsif_recovery.target(desired) else {
             return false;
         };
-        let recovering = surface.hdr_vsif_recovery.in_progress();
-        if surface.compositor.pending_color_state() == target {
+        let pending = surface.compositor.pending_color_state();
+        if !surface.hdr_vsif_recovery.in_progress() && surface.failed_color_state == Some(target) {
+            // If even rollback failed, pending can still be the rejected target.
+            return pending == surface.compositor.current_color_state();
+        }
+        if pending == target {
             surface.hdr_vsif_recovery.staged(target);
             advance_vsif_recovery(surface);
-            return true;
-        }
-        if !recovering && surface.failed_color_state == Some(target) {
             return true;
         }
         if surface.compositor.queued_frame().is_some() {
@@ -4794,6 +4927,8 @@ fn reconcile_connector_color_state(
                     surface.failed_color_state = None;
                 }
                 surface.hdr_vsif_recovery.staged(target);
+                // A signal-only change can have identical blend luminances and no damage.
+                surface.last_blend = None;
                 info!(
                     connector = surface.name.connector,
                     hdr = is_hdr_color_state(target),
@@ -4810,114 +4945,94 @@ fn reconcile_connector_color_state(
                     "failed to update HDR signalling: {err:?}"
                 );
                 if temporary_color_state_error(&err) {
-                    // Keep the transition and retry after a buffer/device becomes usable.
+                    // Pending can still contain a previous failed commit if rollback failed.
                     surface.color_update_deferred = true;
-                    return true;
+                    return pending == surface.compositor.current_color_state();
                 }
-                if is_ll_dv_state(target) && !surface.hdr_vsif_recovery.clearing() {
-                    surface.ll_dv_rejected = true;
-                    surface.failed_color_state = Some(target);
+                reject_color_state(surface, target, invalid_color_state_error(&err));
+                if is_ll_dv_state(target) {
                     desired = hdr10_fallback;
-                    warn!(connector = surface.name.connector, "LLDV rejected; falling back to HDR10 until output configuration changes or recreation");
-                    continue;
+                } else if !surface.hdr_vsif_recovery.in_progress() {
+                    return restore_accepted_color_state(surface)
+                        && !surface.hdr_vsif_recovery.clearing();
                 }
-                if recovering {
-                    let current = surface.compositor.current_color_state();
-                    if let Some(failed) = surface.hdr_vsif_recovery.failed(target, current) {
-                        surface.failed_color_state = Some(failed);
-                    }
-                    surface.compositor.reset_buffers();
-                    surface.last_blend = None;
-                    if surface.hdr_vsif_recovery.in_progress() {
-                        warn!(
-                            connector = surface.name.connector,
-                            "HDMI VSIF recovery failed; clearing the temporary signal with SDR"
-                        );
-                    } else {
-                        warn!(connector = surface.name.connector,
-                            "HDMI VSIF cleanup rejected; holding the last accepted frame until output configuration changes");
-                    }
-                    continue;
-                }
-                surface.failed_color_state = Some(target);
-                if invalid_color_state_error(&err)
-                    && surface.hdr_vsif_recovery.begin(
-                        surface.vsif_recovery_supported,
-                        surface.compositor.current_color_state(),
-                        target,
-                    )
-                {
-                    surface.failed_color_state = None;
-                    surface.compositor.reset_buffers();
-                    surface.last_blend = None;
-                    warn!(connector = surface.name.connector,
-                        "HDR10 rejected with VSIF cleared; trying one SDR neutral-VSIF frame to refresh the NVIDIA cache");
-                    continue;
-                }
-                return true;
             }
         }
     }
     false
 }
 
-/// TEST_ONLY success is not a guarantee that the ensuing full frame can be
-/// committed. Cancel failed recovery frames before attempting another render.
-fn recover_after_frame_error<A, B, F>(surface: &mut Surface, err: &FrameError<A, B, F>) -> bool
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorFrameFailure {
+    Ignore,
+    Defer,
+    Reject,
+}
+
+/// A pending frame has passed the real commit. A queued frame still owns its
+/// uncommitted color state, which cannot be changed until Smithay dequeues it.
+fn color_frame_failure<A, B, F>(
+    current: ConnectorColorState,
+    attempted: ConnectorColorState,
+    queued: bool,
+    recovering: bool,
+    ll_dv_rejected: bool,
+    err: &FrameError<A, B, F>,
+) -> ColorFrameFailure
 where
     A: std::error::Error + Send + Sync + 'static,
     B: std::error::Error + Send + Sync + 'static,
     F: std::error::Error + Send + Sync + 'static,
 {
-    if !surface.hdr_vsif_recovery.in_progress() || temporary_color_state_error(err) {
-        return false;
+    if matches!(err, FrameError::EmptyFrame) {
+        return ColorFrameFailure::Ignore;
     }
-    let pending = surface.compositor.pending_color_state();
-    let current = surface.compositor.current_color_state();
-    if let Some(failed) = surface.hdr_vsif_recovery.failed(pending, current) {
-        surface.failed_color_state = Some(failed);
+    // Ordinary page flip failures must not blacklist an already accepted HDR10
+    // state. An active LLDV link gets one chance to switch back to HDR10.
+    if !recovering && current == attempted && (ll_dv_rejected || !is_ll_dv_state(attempted)) {
+        return ColorFrameFailure::Ignore;
     }
-    surface.compositor.reset_buffers();
-    surface.last_blend = None;
-    warn!(
-        connector = surface.name.connector,
-        "HDMI VSIF recovery frame failed; cancelling the transition: {err:?}"
-    );
-    if !surface.hdr_vsif_recovery.in_progress() {
-        warn!(connector = surface.name.connector,
-            "HDMI VSIF cleanup rejected; holding the last accepted frame until output configuration changes");
+    if queued || temporary_color_state_error(err) {
+        return ColorFrameFailure::Defer;
     }
-    true
+    if recovering || matches!(err, FrameError::DrmError(_)) {
+        ColorFrameFailure::Reject
+    } else {
+        ColorFrameFailure::Ignore
+    }
 }
 
-fn should_reject_ll_dv_frame(pending: ConnectorColorState, rejected: bool, err: &DrmError) -> bool {
-    if rejected || !is_ll_dv_state(pending) {
-        return false;
-    }
-    !temporary_drm_error(err)
-}
-
-/// A frame can fail its real DRM test/commit after the preliminary color-state test passed.
-/// Stop trying LLDV and redraw through the HDR10 reconciliation path, preserving retries for
-/// temporary loss of the device or DRM master during session switches.
-fn reject_ll_dv_after_drm_error(surface: &mut Surface, err: &DrmError) -> bool {
-    if !should_reject_ll_dv_frame(
-        surface.compositor.pending_color_state(),
+fn recover_after_frame_error<A, B, F>(
+    surface: &mut Surface,
+    attempted: ConnectorColorState,
+    err: &FrameError<A, B, F>,
+) where
+    A: std::error::Error + Send + Sync + 'static,
+    B: std::error::Error + Send + Sync + 'static,
+    F: std::error::Error + Send + Sync + 'static,
+{
+    let queued = surface.compositor.queued_frame().is_some();
+    match color_frame_failure(
+        surface.compositor.current_color_state(),
+        attempted,
+        queued,
+        surface.hdr_vsif_recovery.in_progress(),
         surface.ll_dv_rejected,
         err,
     ) {
-        return false;
+        ColorFrameFailure::Ignore => (),
+        ColorFrameFailure::Defer => {
+            surface.color_update_deferred = true;
+            if !queued {
+                surface.last_blend = None;
+            }
+        }
+        ColorFrameFailure::Reject => {
+            reject_color_state(surface, attempted, invalid_color_state_error(err));
+            surface.color_update_deferred = surface.hdr_vsif_recovery.target(attempted).is_some();
+            restore_accepted_color_state(surface);
+        }
     }
-
-    surface.ll_dv_rejected = true;
-    surface.failed_color_state = None;
-    surface.last_blend = None;
-    surface.color_update_deferred = true;
-    warn!(
-        connector = surface.name.connector,
-        "LLDV frame rejected by DRM; retrying with HDR10 until output configuration changes: {err:?}"
-    );
-    true
 }
 
 /// Builds the HDR static metadata to signal on the connector for a client's image description:
@@ -4936,12 +5051,12 @@ fn build_hdr_metadata(desc: &ImageDescription, edid: &EdidHdrInfo) -> HdrOutputM
     // the sink nothing, but the resulting metadata change forces a connector commit (a
     // seconds-long blank resync on some driver/sink combinations) every time fullscreen HDR
     // content appears or disappears.
+    let peak = edid.peak_luminance();
     let max_luminance = desc
         .mastering_luminance
         .filter(|(_, max)| *max > 0)
-        .map(|(_, max)| clamp_to(to_u16(max), edid.max_luminance))
-        .or((edid.max_luminance > 0).then_some(edid.max_luminance))
-        .unwrap_or(500);
+        .map(|(_, max)| to_u16(max).min(peak))
+        .unwrap_or(peak);
     let min_luminance = desc
         .mastering_luminance
         .filter(|(_, max)| *max > 0)
@@ -4951,17 +5066,15 @@ fn build_hdr_metadata(desc: &ImageDescription, edid: &EdidHdrInfo) -> HdrOutputM
     let max_cll = desc
         .max_cll
         .filter(|v| *v > 0)
-        .map(|v| clamp_to(to_u16(v), edid.max_luminance))
-        .or((edid.max_luminance > 0).then_some(edid.max_luminance))
-        .unwrap_or(500);
+        .map(|v| to_u16(v).min(peak))
+        .unwrap_or(peak);
     let max_fall = desc
         .max_fall
         .filter(|v| *v > 0)
         .map(|v| clamp_to(to_u16(v), edid.max_frame_avg_luminance))
         .or((edid.max_frame_avg_luminance > 0).then_some(edid.max_frame_avg_luminance))
-        // The frame-average luminance can't exceed the content's max luminance, which matters
-        // for a configured peak-luminance below the placeholder.
-        .unwrap_or(max_cll.min(500));
+        .unwrap_or(DEFAULT_HDR_PEAK_LUMINANCE)
+        .min(max_cll);
 
     // ST 2086 mastering primaries: the client's target color volume, which may exceed the
     // container primaries (extended target volume). Without one, the target defaults to the
@@ -4978,7 +5091,7 @@ fn build_hdr_metadata(desc: &ImageDescription, edid: &EdidHdrInfo) -> HdrOutputM
         display_primaries: [coord(chroma.red), coord(chroma.green), coord(chroma.blue)],
         white_point: coord(chroma.white),
         max_display_mastering_luminance: max_luminance,
-        min_display_mastering_luminance: min_luminance,
+        min_display_mastering_luminance: valid_min_luminance(min_luminance, max_luminance),
         max_cll,
         max_fall,
     }
@@ -5209,11 +5322,11 @@ mod tests {
 
     use crate::backend::tty::{
         build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt,
-        composition_render_node, connector_hdr_signal, display_hdr_metadata, effective_vrr,
-        feedback_formats, hdr_connector_color_state, initial_connector_color_state,
+        color_frame_failure, composition_render_node, connector_hdr_signal, display_hdr_metadata,
+        effective_vrr, feedback_formats, hdr_connector_color_state, initial_connector_color_state,
         is_hdr_color_state, is_ll_dv_state, ll_dv_output_bpc,
-        output_format_change_requires_recreation, presentation_mode, should_reject_ll_dv_frame,
-        temporary_color_state_error, temporary_drm_access_error, wants_10bit_formats, EdidHdrInfo,
+        output_format_change_requires_recreation, presentation_mode, temporary_color_state_error,
+        temporary_drm_access_error, wants_10bit_formats, ColorFrameFailure, EdidHdrInfo,
         FrameRenderStatus,
     };
 
@@ -5268,11 +5381,15 @@ mod tests {
 
     #[test]
     fn ll_dv_commit_failure_falls_back_once_while_retaining_pq_hdr() {
+        use std::io;
         use std::num::NonZeroU32;
 
         use niri_config::output::HdrSignal;
+        use smithay::backend::drm::compositor::FrameError;
         use smithay::backend::drm::{ConnectorColorState, DrmError};
         use smithay::reexports::drm::control::crtc;
+
+        use super::ColorFrameFailure::{Defer, Ignore, Reject};
 
         let metadata = display_hdr_metadata(&EdidHdrInfo::default());
         let pending = hdr_connector_color_state(
@@ -5281,10 +5398,19 @@ mod tests {
             Some(10),
             Some(12),
         );
-        let error = DrmError::TestFailed(crtc::Handle::from(NonZeroU32::new(1).unwrap()));
-        let rejected = should_reject_ll_dv_frame(pending, false, &error);
-        assert!(rejected);
-        assert!(!should_reject_ll_dv_frame(pending, rejected, &error));
+        type Error = FrameError<io::Error, io::Error, io::Error>;
+        let error = Error::DrmError(DrmError::TestFailed(crtc::Handle::from(
+            NonZeroU32::new(1).unwrap(),
+        )));
+        let sdr = ConnectorColorState::default();
+        let failure = |current, attempted, queued, rejected| {
+            color_frame_failure(current, attempted, queued, false, rejected, &error)
+        };
+        assert_eq!(failure(sdr, pending, true, false), Defer);
+        let decision = failure(sdr, pending, false, false);
+        assert_eq!(decision, Reject);
+        assert_eq!(failure(pending, pending, false, false), Reject);
+        assert_eq!(failure(pending, pending, false, true), Ignore);
 
         // The next reconciliation keeps the HDR rendering space but switches the signal
         // and max-bpc request back to HDR10. A repeated failure cannot cause an LLDV loop.
@@ -5292,23 +5418,24 @@ mod tests {
             Some(metadata),
             HdrSignal::LowLatencyDolbyVision,
             Some(10),
-            (!rejected).then_some(12),
+            (decision != Reject).then_some(12),
         );
         assert!(is_hdr_color_state(pending));
         assert!(is_hdr_color_state(fallback));
         assert_eq!(fallback.hdmi_vsif, None);
         assert_eq!(fallback.hdr_metadata, Some(metadata));
         assert_eq!(fallback.max_bpc, Some(10));
-        assert!(!should_reject_ll_dv_frame(fallback, false, &error));
-        assert!(!should_reject_ll_dv_frame(
-            ConnectorColorState::default(),
-            false,
-            &error
-        ));
-
-        // An output config change clears the rejection flag, allowing changed modes or bit-depth
-        // limits one new attempt; only that attempt's own failure can reject it again.
-        assert!(should_reject_ll_dv_frame(pending, false, &error));
+        assert_eq!(fallback.hdmi_link, None);
+        // A failed switch back to HDR10 also requires rollback. Once the old
+        // state is restored, unrelated failures cannot reopen the fallback loop.
+        assert_eq!(failure(sdr, fallback, false, true), Reject);
+        assert_eq!(failure(pending, fallback, false, false), Reject);
+        assert_eq!(failure(fallback, fallback, false, true), Ignore);
+        assert_eq!(failure(sdr, sdr, false, true), Ignore);
+        assert_eq!(
+            color_frame_failure(sdr, pending, false, false, false, &Error::EmptyFrame),
+            Ignore
+        );
     }
 
     #[test]
@@ -5324,8 +5451,25 @@ mod tests {
             None,
             Some(12),
         );
-        for error in [DrmError::DeviceInactive, DrmError::DrmMasterFailed] {
-            assert!(!should_reject_ll_dv_frame(pending, false, &error));
+        type Error = smithay::backend::drm::compositor::FrameError<io::Error, io::Error, io::Error>;
+        for error in [
+            Error::DrmError(DrmError::DeviceInactive),
+            Error::DrmError(DrmError::DrmMasterFailed),
+            Error::NoFreeSlotsError,
+        ] {
+            for recovering in [false, true] {
+                assert_eq!(
+                    color_frame_failure(
+                        Default::default(),
+                        pending,
+                        false,
+                        recovering,
+                        false,
+                        &error
+                    ),
+                    ColorFrameFailure::Defer
+                );
+            }
         }
         // These are the actual errno classes returned during VT/master changes or a busy
         // atomic commit. Invalid formats and device I/O failures still permit fallback.
@@ -5393,6 +5537,13 @@ mod tests {
         assert_eq!(connector_hdr_signal(ConnectorColorState::default()), None);
         assert_eq!(
             connector_hdr_signal(ConnectorColorState {
+                hdmi_link: None,
+                ..pending
+            }),
+            None
+        );
+        assert_eq!(
+            connector_hdr_signal(ConnectorColorState {
                 hdr_metadata: Some(smithay::backend::drm::HdrOutputMetadata {
                     eotf: Eotf::Hlg,
                     ..metadata
@@ -5406,6 +5557,7 @@ mod tests {
             assert_eq!(
                 connector_hdr_signal(ConnectorColorState {
                     hdmi_vsif: HdmiVsifMetadata::new(&payload),
+                    hdmi_link: pending.hdmi_link,
                     ..Default::default()
                 }),
                 None
@@ -5416,7 +5568,7 @@ mod tests {
     #[test]
     fn hdr_signal_transitions_clear_the_other_transport() {
         use niri_config::output::HdrSignal;
-        use smithay::backend::drm::{Colorspace, HdmiVsifMetadata};
+        use smithay::backend::drm::{Colorspace, HdmiColorFormat, HdmiLink, HdmiVsifMetadata};
 
         let metadata = display_hdr_metadata(&EdidHdrInfo::default());
         let ll_dv = hdr_connector_color_state(
@@ -5434,6 +5586,13 @@ mod tests {
             Some(HdmiVsifMetadata::low_latency_dolby_vision())
         );
         assert_eq!(ll_dv.max_bpc, Some(12));
+        assert_eq!(
+            ll_dv.hdmi_link,
+            Some(HdmiLink {
+                format: HdmiColorFormat::Rgb,
+                bpc: 12
+            })
+        );
 
         // Explicit HDR10 and unsupported/rejected LLDV must produce the same state.
         let hdr10 = hdr_connector_color_state(Some(metadata), HdrSignal::Hdr10, Some(10), Some(12));
@@ -5446,6 +5605,7 @@ mod tests {
         assert_eq!(hdr10, fallback);
         assert_eq!(hdr10.hdr_metadata, Some(metadata));
         assert_eq!(hdr10.hdmi_vsif, None);
+        assert_eq!(hdr10.hdmi_link, None);
         assert!(is_hdr_color_state(hdr10));
         assert!(!is_ll_dv_state(hdr10));
 
@@ -5455,26 +5615,41 @@ mod tests {
             assert_eq!(sdr.colorspace, Colorspace::Default);
             assert_eq!(sdr.hdr_metadata, None);
             assert_eq!(sdr.hdmi_vsif, None);
+            assert_eq!(sdr.hdmi_link, None);
             assert!(!is_hdr_color_state(sdr));
         }
-        // NVIDIA may lack a max-bpc property: never invent a property request.
-        assert_eq!(
-            hdr_connector_color_state(
+        // The standard cap may be absent or higher than the requested wire depth.
+        for max_bpc in [None, Some(12)] {
+            let state = hdr_connector_color_state(
                 Some(metadata),
                 HdrSignal::LowLatencyDolbyVision,
-                None,
-                Some(12),
-            )
-            .max_bpc,
-            None
-        );
+                max_bpc,
+                Some(10),
+            );
+            assert_eq!(state.max_bpc, max_bpc);
+            assert_eq!(
+                state.hdmi_link,
+                Some(HdmiLink {
+                    format: HdmiColorFormat::Rgb,
+                    bpc: 10
+                })
+            );
+        }
+        for invalid in [0, 8, 16] {
+            assert_eq!(
+                hdr_connector_color_state(
+                    Some(metadata),
+                    HdrSignal::LowLatencyDolbyVision,
+                    Some(10),
+                    Some(invalid),
+                ),
+                hdr10
+            );
+        }
     }
 
-    #[test]
-    fn ll_dv_requires_connector_and_compatible_sink_capabilities() {
-        use smithay_drm_extras::display_info::DolbyVisionCapabilities;
-
-        let caps = DolbyVisionCapabilities {
+    fn dv_v2() -> super::DolbyVisionCapabilities {
+        super::DolbyVisionCapabilities {
             version: 2,
             supports_low_latency: true,
             supports_standard: false,
@@ -5485,48 +5660,114 @@ mod tests {
             target_min_luminance: 0.0006,
             target_max_luminance: 578.3,
             primaries: [[0.6758, 0.3164], [0.2656, 0.6914], [0.1484, 0.0586]],
+        }
+    }
+
+    #[test]
+    fn ll_dv_requires_connector_and_compatible_sink_capabilities() {
+        use super::{DolbyVisionCapabilities, Fourcc};
+
+        let caps = dv_v2();
+        let format = Fourcc::Xrgb2101010;
+        let depth = |caps, range| ll_dv_output_bpc(true, format, Some(caps), &range);
+        assert_eq!(depth(caps, None), Some(12));
+        assert_eq!(depth(caps, Some(8..=12)), Some(12));
+        assert_eq!(depth(caps, Some(8..=10)), None);
+        assert_eq!(ll_dv_output_bpc(false, format, Some(caps), &None), None);
+        assert_eq!(ll_dv_output_bpc(true, format, None, &None), None);
+        assert_eq!(
+            ll_dv_output_bpc(true, Fourcc::Argb8888, Some(caps), &None),
+            None
+        );
+        for unsupported in [
+            DolbyVisionCapabilities { version: 1, ..caps },
+            DolbyVisionCapabilities { version: 3, ..caps },
+            DolbyVisionCapabilities {
+                supports_low_latency: false,
+                ..caps
+            },
+            DolbyVisionCapabilities {
+                supports_low_latency_hdmi: false,
+                ..caps
+            },
+            DolbyVisionCapabilities {
+                supports_444_12bit: false,
+                ycbcr422_12bit: true,
+                ..caps
+            },
+        ] {
+            assert_eq!(depth(unsupported, None), None);
+        }
+        for supports_444_12bit in [false, true] {
+            let caps = DolbyVisionCapabilities {
+                supports_444_10bit: true,
+                supports_444_12bit,
+                ..caps
+            };
+            assert_eq!(depth(caps, None), Some(10));
+            assert_eq!(depth(caps, Some(8..=10)), Some(10));
+            assert_eq!(depth(caps, Some(8..=8)), None);
+        }
+    }
+
+    #[test]
+    fn frame_luminance_follows_staged_transport_and_peak_override() {
+        use niri_config::output::HdrSignal;
+
+        let edid = EdidHdrInfo {
+            max_luminance: 800,
+            min_luminance: 100,
+            max_frame_avg_luminance: 700,
+            ..Default::default()
         };
-        assert_eq!(ll_dv_output_bpc(true, Some(caps), &None), Some(12));
-        assert_eq!(ll_dv_output_bpc(true, Some(caps), &Some(8..=12)), Some(12));
-        assert_eq!(ll_dv_output_bpc(true, Some(caps), &Some(8..=10)), None);
-        assert_eq!(ll_dv_output_bpc(false, Some(caps), &None), None);
-        assert_eq!(ll_dv_output_bpc(true, None, &None), None);
+        let metadata = display_hdr_metadata(&edid);
+        let signal = HdrSignal::LowLatencyDolbyVision;
+        let ll_dv = hdr_connector_color_state(Some(metadata), signal, None, Some(12));
+        let fallback = hdr_connector_color_state(Some(metadata), signal, None, None);
+        let target = |staged, dv, peak| {
+            let info = edid.for_frame(staged, Some(dv), peak);
+            (
+                info.min_luminance,
+                info.max_luminance,
+                info.max_frame_avg_luminance,
+            )
+        };
+        let dv = dv_v2();
+        assert_eq!(target(ll_dv, dv, None), (6, 578, 578));
+        assert_eq!(target(ll_dv, dv, Some(400.4)), (6, 400, 400));
+        assert_eq!(target(ll_dv, dv, Some(900.)), (6, 900, 700));
+        // A rejected switch in either direction must immediately use the staged target.
+        assert_eq!(target(fallback, dv, None), (100, 800, 700));
+        assert_eq!(target(fallback, dv, Some(450.)), (100, 450, 450));
+        assert_eq!(fallback.hdr_metadata, Some(metadata));
+        assert_eq!(target(ll_dv, dv, None), (6, 578, 578));
+
+        for (min, max) in [
+            (0., 0.),
+            (0., -1.),
+            (0., 0.1),
+            (0., 10_001.),
+            (1., 1.),
+            (2., 1.),
+            (-0.01, 600.),
+            (7., 600.),
+            (0., f32::NAN.into()),
+            (0., f32::INFINITY.into()),
+        ] {
+            let invalid = super::DolbyVisionCapabilities {
+                target_min_luminance: min,
+                target_max_luminance: max,
+                ..dv
+            };
+            assert_eq!(target(ll_dv, invalid, None), (100, 800, 700));
+        }
+        let missing = EdidHdrInfo::default();
+        assert_eq!(missing.for_frame(ll_dv, Some(dv), None).max_luminance, 578);
         assert_eq!(
-            ll_dv_output_bpc(
-                true,
-                Some(DolbyVisionCapabilities {
-                    supports_low_latency: false,
-                    ..caps
-                }),
-                &None
-            ),
-            None
+            missing.for_frame(fallback, Some(dv), None).max_luminance,
+            500
         );
-        // A sink supporting only 4:2:2 cannot use this 4:4:4 compositor path.
-        assert_eq!(
-            ll_dv_output_bpc(
-                true,
-                Some(DolbyVisionCapabilities {
-                    supports_444_12bit: false,
-                    ycbcr422_12bit: true,
-                    ..caps
-                }),
-                &None
-            ),
-            None
-        );
-        assert_eq!(
-            ll_dv_output_bpc(
-                true,
-                Some(DolbyVisionCapabilities {
-                    supports_444_10bit: true,
-                    supports_444_12bit: false,
-                    ..caps
-                }),
-                &Some(8..=10)
-            ),
-            Some(10)
-        );
+        assert_eq!(missing.for_frame(ll_dv, None, None).max_luminance, 500);
     }
 
     #[test]
@@ -5600,6 +5841,7 @@ mod tests {
                 colorspace: Colorspace::Bt2020Rgb,
                 hdr_metadata: Some(display_hdr_metadata(&edid.with_peak_luminance(Some(400.4)))),
                 hdmi_vsif: None,
+                hdmi_link: None,
                 max_bpc: Some(10),
             }
         );
@@ -5638,6 +5880,7 @@ mod tests {
                     colorspace: Colorspace::Default,
                     hdr_metadata: None,
                     hdmi_vsif: None,
+                    hdmi_link: None,
                     max_bpc
                 }
             );
@@ -5855,6 +6098,27 @@ mod tests {
         assert_eq!(meta.min_display_mastering_luminance, 200);
         assert_eq!(meta.max_cll, 650);
         assert_eq!(meta.max_fall, 300);
+
+        // Neither the EDID fallback nor an inconsistent client can make MaxFALL > MaxCLL.
+        for max_fall in [None, Some(0), Some(600)] {
+            let desc = ImageDescription {
+                max_cll: Some(250),
+                max_fall,
+                ..pq_desc
+            };
+            assert_eq!(build_hdr_metadata(&desc, &edid).max_fall, 250);
+        }
+        let meta = build_hdr_metadata(&desc, &EdidHdrInfo::default());
+        assert_eq!(meta.max_display_mastering_luminance, 500);
+        assert_eq!(meta.max_cll, 500);
+        let invalid = ImageDescription {
+            mastering_luminance: Some((10000, 1)),
+            ..pq_desc
+        };
+        assert_eq!(
+            build_hdr_metadata(&invalid, &edid).min_display_mastering_luminance,
+            0
+        );
 
         // Client data beyond the sink's capabilities is clamped to the EDID.
         let desc = ImageDescription {

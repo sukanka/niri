@@ -41,7 +41,9 @@ impl HdrVsifRecovery {
             || current.colorspace != Colorspace::Default
             || current.hdr_metadata.is_some()
             || current.hdmi_vsif.is_some()
+            || current.hdmi_link.is_some()
             || requested.hdmi_vsif.is_some()
+            || requested.hdmi_link.is_some()
             || !requested
                 .hdr_metadata
                 .is_some_and(|metadata| metadata.eotf == Eotf::SmpteSt2084)
@@ -52,6 +54,7 @@ impl HdrVsifRecovery {
         self.phase = Phase::Prime {
             neutral: ConnectorColorState {
                 hdmi_vsif: Some(HdmiVsifMetadata::hdmi_no_additional_video_format()),
+                hdmi_link: None,
                 ..current
             },
             requested,
@@ -153,7 +156,7 @@ impl HdrVsifRecovery {
 
 #[cfg(test)]
 mod tests {
-    use smithay::backend::drm::HdrOutputMetadata;
+    use smithay::backend::drm::{HdmiColorFormat, HdmiLink, HdrOutputMetadata};
 
     use super::*;
 
@@ -162,6 +165,18 @@ mod tests {
             colorspace: Colorspace::Bt2020Rgb,
             hdr_metadata: Some(HdrOutputMetadata::pq_bt2020(554, 1, 554, 315)),
             max_bpc: Some(12),
+            ..Default::default()
+        }
+    }
+
+    fn ll_dv() -> ConnectorColorState {
+        ConnectorColorState {
+            colorspace: Colorspace::Bt2020Rgb,
+            hdmi_vsif: Some(HdmiVsifMetadata::low_latency_dolby_vision()),
+            hdmi_link: Some(HdmiLink {
+                format: HdmiColorFormat::Rgb,
+                bpc: 12,
+            }),
             ..Default::default()
         }
     }
@@ -178,6 +193,7 @@ mod tests {
         let neutral = recovery.target(hdr).unwrap();
         assert_eq!(neutral.colorspace, Colorspace::Default);
         assert!(neutral.hdr_metadata.is_none());
+        assert!(neutral.hdmi_link.is_none());
         assert_eq!(neutral.max_bpc, Some(10));
         assert_eq!(neutral.hdmi_vsif.unwrap().as_bytes(), &[3, 12, 0, 0]);
         recovery.staged(neutral);
@@ -194,16 +210,12 @@ mod tests {
     #[test]
     fn latest_request_wins_after_neutral_commit() {
         let sdr = ConnectorColorState::default();
-        let ll_dv = ConnectorColorState {
-            colorspace: Colorspace::Bt2020Rgb,
-            hdmi_vsif: Some(HdmiVsifMetadata::low_latency_dolby_vision()),
-            ..Default::default()
-        };
         for latest in [
             sdr,
-            ll_dv,
+            ll_dv(),
             ConnectorColorState {
                 max_bpc: Some(10),
+                hdmi_link: None,
                 ..hdr10()
             },
         ] {
@@ -217,6 +229,24 @@ mod tests {
             recovery.staged(latest);
             assert!(!recovery.applied(latest, latest));
         }
+    }
+
+    #[test]
+    fn rejected_ll_dv_retry_can_stage_hdr10_without_a_second_prime() {
+        let sdr = ConnectorColorState::default();
+        let mut recovery = HdrVsifRecovery::default();
+        assert!(recovery.begin(true, sdr, hdr10()));
+        let neutral = recovery.target(hdr10()).unwrap();
+        assert!(recovery.applied(neutral, neutral));
+        recovery.staged(ll_dv());
+        assert!(recovery.applied(neutral, ll_dv()));
+        // Rollback cancels pending LLDV without consuming the HDR10 retry.
+        assert!(recovery.applied(neutral, neutral));
+        assert_eq!(recovery.target(hdr10()), Some(hdr10()));
+        recovery.staged(hdr10());
+        assert!(recovery.applied(neutral, hdr10()));
+        assert!(!recovery.applied(hdr10(), hdr10()));
+        assert!(!recovery.begin(true, sdr, hdr10()));
     }
 
     #[test]
@@ -276,12 +306,25 @@ mod tests {
         let mut recovery = HdrVsifRecovery::default();
         assert!(!recovery.begin(false, sdr, hdr10()));
         assert!(!recovery.begin(true, hdr10(), hdr10()));
-        let ll_dv = ConnectorColorState {
-            hdmi_vsif: Some(HdmiVsifMetadata::low_latency_dolby_vision()),
-            ..sdr
-        };
-        assert!(!recovery.begin(true, ll_dv, hdr10()));
-        assert!(!recovery.begin(true, sdr, ll_dv));
+        assert!(!recovery.begin(true, ll_dv(), hdr10()));
+        assert!(!recovery.begin(true, sdr, ll_dv()));
+        let link = ll_dv().hdmi_link;
+        assert!(!recovery.begin(
+            true,
+            ConnectorColorState {
+                hdmi_link: link,
+                ..sdr
+            },
+            hdr10()
+        ));
+        assert!(!recovery.begin(
+            true,
+            sdr,
+            ConnectorColorState {
+                hdmi_link: link,
+                ..hdr10()
+            }
+        ));
         assert!(!recovery.begin(true, sdr, sdr));
         assert!(recovery.begin(true, sdr, hdr10()));
     }
