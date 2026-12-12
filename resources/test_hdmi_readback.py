@@ -12,6 +12,9 @@ else:
 
 MODE = {"width": 3840, "height": 2160, "refresh_rate": 119880}
 UNKNOWN = {"bpc": None, "format": None, "frl": None, "dsc": None}
+DEVICE = readback.SYS_DRM / "card7" / "device"
+GPUS = readback.NV_GPUS
+PCI = "0000:09:00.0"
 EDID_PATH = readback.SYS_DRM / "card7-HDMI-A-1" / "edid"
 DPYS = readback.NV_MODESET / "dpys"
 HEADS = readback.NV_MODESET / "heads"
@@ -40,12 +43,20 @@ def display(port="HDMI-9", data=EDID):
 """
 
 
-def head(port="HDMI-9", protocol="HDMI FRL", depth="30bpp 4:4:4"):
-    return f""" head 3                      : Example Panel ({port})
+def head(
+    port="HDMI-9",
+    protocol="HDMI FRL",
+    depth="30bpp 4:4:4",
+    *,
+    index=3,
+    mode="3840 x 2160 @ 119.8798 Hz",
+    vrr="Gaming",
+):
+    return f""" head {index}                      : Example Panel ({port})
   protocol                   : {protocol}
-  mode                       : 3840 x 2160 @ 119.8798 Hz
+  mode                       : {mode}
   depth                      : {depth}
-  vrr mode                   : Gaming
+  vrr mode                   : {vrr}
 """
 
 
@@ -68,6 +79,9 @@ connector[79]: DP-1
 class ReadbackTests(unittest.TestCase):
     def setUp(self):
         self.files = {
+            DEVICE: Path("/sys/devices/pci0000:00") / PCI,
+            GPUS: [GPUS / PCI],
+            GPUS / PCI: True,
             EDID_PATH: EDID,
             DPYS: GPU + display(data=EDID + block(b"\x70")),
             HEADS: GPU + " head 0 : inactive\n" + head(),
@@ -75,13 +89,13 @@ class ReadbackTests(unittest.TestCase):
             BPC: "Current: 10\nMaximum: 12\n",
         }
 
-        def read(path):
+        def read(path, **kwargs):
             value = self.files[path]
             if isinstance(value, OSError):
                 raise value
             return value
 
-        for method in ("read_text", "read_bytes"):
+        for method in ("read_text", "read_bytes", "resolve", "iterdir", "is_dir"):
             patcher = patch.object(Path, method, read)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -98,6 +112,7 @@ class ReadbackTests(unittest.TestCase):
                 "chroma": "4:4:4",
                 "frl": True,
                 "dsc": False,
+                "vrr_mode": "Gaming",
                 "source": str(HEADS),
             },
         )
@@ -120,20 +135,34 @@ class ReadbackTests(unittest.TestCase):
                 self.assertIs(link["dsc"], True)
                 self.assertIs(link["frl"], True)
 
-    def test_same_label_on_two_devices_and_same_model_on_two_ports(self):
-        self.files[DPYS] = (
-            "deviceId: 00\n"
-            + display(data=OTHER)
-            + GPU
-            + display("HDMI-0", OTHER)
-            + display()
-        )
+    def test_require_sole_matching_pci_gpu_even_with_one_matching_edid(self):
+        other = GPUS / "0000:01:00.0"
+        for files in (
+            {GPUS: []},
+            {GPUS: [other]},
+            {GPUS: [GPUS / PCI, other]},
+            {GPUS / PCI: False},
+            {DEVICE: Path("/sys/devices/platform/card7"), GPUS: [GPUS / "card7"]},
+        ):
+            with patch.dict(self.files, files):
+                self.assertEqual(self.link(), UNKNOWN)
+
+    def test_reject_multiple_or_inconsistent_rm_devices(self):
+        other = "deviceId: 00\n"
+        for files in (
+            {DPYS: other + display(data=OTHER) + GPU + display()},
+            {HEADS: GPU + head() + other + " head 0 : inactive\n"},
+            {DPYS: GPU + display() + GPU + display(data=OTHER)},
+            {HEADS: other + head()},
+            {DPYS: display()},
+        ):
+            with patch.dict(self.files, files):
+                self.assertEqual(self.link(), UNKNOWN)
+
+    def test_same_model_on_two_ports(self):
+        self.files[DPYS] = GPU + display("HDMI-0", OTHER) + display()
         self.files[HEADS] = (
-            "deviceId: 00\n"
-            + head()
-            + GPU
-            + head("HDMI-0")
-            + head(protocol="TMDS", depth="24bpp 4:4:4")
+            GPU + head("HDMI-0", index=1) + head(protocol="TMDS", depth="24bpp 4:4:4")
         )
         link = self.link()
         self.assertEqual(link["bpc"], 8)
@@ -178,10 +207,60 @@ class ReadbackTests(unittest.TestCase):
         self.files[HEADS] = GPU + head().replace("119.8798", "119.8810")
         self.assertEqual(self.link()["bpc"], 10)
 
+    def test_vrr_mode_is_raw_and_optional(self):
+        for vrr in ("Gaming", "Media", "None", "Unknown"):
+            self.files[HEADS] = GPU + head(vrr=vrr)
+            self.assertEqual(self.link()["vrr_mode"], vrr)
+            self.assertNotIn("vrr_enabled", self.link())
+        self.files[HEADS] = GPU + head().split("  vrr mode")[0]
+        self.assertIsNone(self.link().get("vrr_mode"))
+
+    def test_4k240_split_requires_one_display_and_consistent_half_width_heads(self):
+        mode = {**MODE, "refresh_rate": 240000}
+
+        def half(index, **params):
+            fields = {"mode": "1920 x 2160 @ 240.0000 Hz", "protocol": "HDMI FRL (DSC)"}
+            return head(index=index, **(fields | params))
+
+        self.files[HEADS] = GPU + half(2) + half(3)
+        link = self.link(mode=mode)
+        self.assertEqual(
+            (link["bpc"], link["dsc"], link["vrr_mode"]), (10, True, "Gaming")
+        )
+        self.files[HEADS] = GPU + "".join(
+            half(i, protocol="HDMI FRL", depth="30bpp 4:2:0 (hw)") for i in (0, 1)
+        )
+        self.assertIs(self.link(mode=mode)["dsc"], False)
+        for rows in (
+            half(2),
+            half(2) * 2,
+            half(1) + half(2),
+            half(2) + half(3) + half(1),
+            half(2) + half(3, port="HDMI-0"),
+            half(2) + half(3, vrr="Media"),
+            half(2) + half(3, depth="24bpp 4:4:4"),
+            half(2) + half(3, protocol="HDMI FRL"),
+            half(2) + half(3, mode="1920 x 2160 @ 239.9999 Hz"),
+            (half(2) + half(3)).replace(" (DSC)", ""),
+            (half(2) + half(3)).replace("1920", "3840"),
+            (half(2) + half(3)).replace("2160", "1080"),
+            (half(2) + half(3)).replace("240.0000", "120.0000"),
+        ):
+            with self.subTest(rows=rows):
+                self.files[HEADS] = GPU + rows
+                self.assertEqual(self.link(mode=mode), UNKNOWN)
+
     def test_unknown_depth_keeps_valid_protocol(self):
         self.files[HEADS] = GPU + head(depth="30bpp 4:2:2")
         self.assertEqual(
-            self.link(), {**UNKNOWN, "source": str(HEADS), "frl": True, "dsc": False}
+            self.link(),
+            {
+                **UNKNOWN,
+                "source": str(HEADS),
+                "frl": True,
+                "dsc": False,
+                "vrr_mode": "Gaming",
+            },
         )
 
     def test_amd_only_selected_active_crtc_current(self):

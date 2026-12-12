@@ -10,8 +10,10 @@ import sys
 from pathlib import Path
 
 if __package__:
+    from .hdmi_crtc import parse_crtc
     from .hdmi_readback import physical_link
 else:
+    from hdmi_crtc import parse_crtc
     from hdmi_readback import physical_link
 
 SYS_DRM = Path("/sys/class/drm")
@@ -70,6 +72,13 @@ def niri_output(name):
     node = row.get("scanout_node")
     if not isinstance(node, str) or not re.fullmatch(r"/dev/dri/card[0-9]+", node):
         raise ValueError(f"no DRM scanout_node for {name}")
+    frame = row.get("last_frame")
+    submitted = frame.get("mode") if isinstance(frame, dict) else None
+    if submitted is not None and (
+        not isinstance(submitted, dict)
+        or any(submitted.get(k) != mode[k] for k in fields)
+    ):
+        raise ValueError("niri output mode differs from last submitted frame")
     signal = row.get("hdr_signal")
     if signal is None and row.get("hdr_enabled") is False:
         signal = "sdr"
@@ -81,7 +90,9 @@ def niri_output(name):
     return {
         "scanout_node": node,
         "mode": {k: mode[k] for k in fields},
-        "committed_signal": signal,
+        "committed_signal": signal if isinstance(frame, dict) else None,
+        "vrr_enabled": row.get("vrr_enabled"),
+        "mode_submitted": submitted is not None,
         "requested_signal": details.get("requested_signal"),
         "hdmi_link_mode": details.get("hdmi_link_mode"),
         "hdmi_requested_bpc": details.get("hdmi_requested_bpc"),
@@ -207,13 +218,15 @@ def probe(name):
     driver = connector_id = None
     props = dict.fromkeys((COLOR, FORMAT, BPC, VSIF, HDR))
     warnings = []
+    crtc = dict.fromkeys(("active", "vrr_enabled", "crtc_id"))
     try:
         driver = (SYS_DRM / card / "device/driver").readlink().name
         if driver == "nvidia":
             driver = "nvidia-drm"
         connector_id = (connector / "connector_id").read_text().strip()
-        text = query("modetest", "-M", driver, "-D", node, "-c")
-        props.update(parse_modetest(text, name, connector_id))
+        text = query("modetest", "-M", driver, "-D", node, "-a", "-c", "-p")
+        props.update(parse_modetest(text.partition("\nCRTCs:")[0], name, connector_id))
+        crtc = parse_crtc(text, name, connector_id)
     except (OSError, ValueError) as error:
         warnings.append(f"DRM query failed ({error})")
     try:
@@ -221,14 +234,22 @@ def probe(name):
     except (OSError, ValueError) as error:
         edid = ""
         warnings.append(f"EDID unavailable ({error})")
+    active = crtc["active"] is True and niri["committed_signal"] is not None
+    if not active:
+        warnings.append("No confirmed active CRTC and submitted frame")
+    if crtc["vrr_enabled"] is not None and niri["vrr_enabled"] != crtc["vrr_enabled"]:
+        warnings.append("DRM VRR_ENABLED differs from niri's last submitted frame")
     return {
         "output": name,
         "niri": niri,
         "driver": driver,
         "connector_id": connector_id,
         "drm": props,
-        "check": check_signal(niri["committed_signal"], props),
-        "physical": physical_link(driver, card, name, niri["mode"]),
+        "crtc": crtc,
+        "check": check_signal(niri["committed_signal"] if active else None, props),
+        "physical": physical_link(driver, card, name, niri["mode"])
+        if active
+        else dict.fromkeys(("bpc", "format", "frl", "dsc")),
         "edid": parse_edid(edid),
         "rgb_4k240": rgb_4k240(),
         "warnings": warnings,
@@ -268,6 +289,7 @@ def show(report):
                 niri, "hdmi_link_mode", "hdmi_requested_format", "hdmi_requested_bpc"
             ),
         )
+    print("DRM CRTC", fields(report["crtc"]))
     print("DRM committed", fields(drm, COLOR, FORMAT, BPC))
     for key in (VSIF, HDR):
         blob = drm.get(key)

@@ -5,7 +5,7 @@ import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 if __package__:
     from . import hdr_matrix as matrix
@@ -13,7 +13,9 @@ else:
     import hdr_matrix as matrix
 
 
+PROBE = f"{matrix.__package__}.hdmi_probe" if matrix.__package__ else "hdmi_probe"
 NAME = "HDMI-A-1"
+NODE = "/dev/dri/card1"
 SDR = "59.94/off/sdr"
 HDR = "119.88/on/hdr10"
 DV = "240/on/ll-dv"
@@ -34,6 +36,7 @@ def sample(state=DV, timestamp=1):
     }
     status = {
         "name": NAME,
+        "scanout_node": NODE,
         "last_frame": {
             "direct_scanout": False,
             "mode": dict(output["modes"][output["current_mode"]], is_preferred=False),
@@ -53,6 +56,34 @@ def recording(*states, start=1):
         "output": NAME,
         "samples": [sample(state, i) for i, state in enumerate(states, start)],
     }
+
+
+def driver_recording(*states):
+    data = recording(*states)
+    for item in data["samples"]:
+        status = item["render_status"]
+        signal = status.get("hdr_signal", "sdr")
+        if signal == "ll-dv":
+            status["hdr_details"]["hdmi_link_mode"] = "automatic"
+        output = item["output"]
+        item["readback"] = {
+            "niri": {
+                "scanout_node": NODE,
+                "mode": output["modes"][output["current_mode"]].copy(),
+                "committed_signal": signal,
+                "hdmi_link_mode": status["hdr_details"].get("hdmi_link_mode"),
+            },
+            "check": {"status": "ok"},
+            "physical": {
+                "bpc": 10,
+                "format": None,
+                "chroma": "4:4:4",
+                "frl": True,
+                "dsc": True,
+            },
+            "crtc": {"active": True, "vrr_enabled": status["vrr_enabled"]},
+        }
+    return data
 
 
 def run(*args):
@@ -94,6 +125,49 @@ class SamplingTests(unittest.TestCase):
             * 2,
         )
         self.assertEqual(json.loads(text), recording(DV, DV))
+
+    def test_readback_capture_and_offline_replay(self):
+        data = driver_recording(DV, DV)
+        item = data["samples"][0]
+        replies = [{NAME: item["output"]}, [item["render_status"]]]
+        module = Mock()
+        module.probe.return_value = item["readback"]
+        with (
+            patch.dict("sys.modules", {PROBE: module}),
+            patch.object(matrix, "query", side_effect=replies * 2),
+            patch("time.sleep"),
+            patch("time.time_ns", side_effect=[1, 2]),
+        ):
+            code, text = run("--capture", "--readback", "--samples", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(module.probe.call_args_list, [call(NAME), call(NAME)])
+        self.assertEqual(json.loads(text), data)
+        with (
+            patch.dict("sys.modules", {PROBE: None}),
+            patch.object(matrix, "query") as ipc,
+        ):
+            code, text = evaluate(data, "--readback", "--sequence", DV)
+            ipc.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertIn("HDMI readback DRM check=ok", text)
+        self.assertIn(
+            "physical bpc=10 format=unknown chroma=4:4:4 FRL=yes DSC active=yes", text
+        )
+        self.assertNotIn("DSC active=unknown", text)
+        self.assertNotIn("IPC only", text)
+
+    def test_missing_probe_does_not_silently_downgrade(self):
+        item = sample()
+        replies = [{NAME: item["output"]}, [item["render_status"]]]
+        with (
+            patch.dict("sys.modules", {PROBE: None}),
+            patch.object(matrix, "query", side_effect=replies * 2),
+            redirect_stderr(StringIO()),
+        ):
+            self.assertNotIn("readback", matrix.sample(NAME))
+            with self.assertRaises(SystemExit) as error:
+                run("--capture", "--readback", "--samples", "1")
+        self.assertEqual(error.exception.code, 2)
 
     def test_no_default_or_unbounded_polling(self):
         with patch.object(matrix, "query") as ipc, redirect_stderr(StringIO()):
@@ -139,9 +213,11 @@ class ObservationTests(unittest.TestCase):
                 self.assertEqual(matrix.observe(NAME, item).state, "unknown")
         item = sample(SDR)
         item["render_status"]["hdr_details"]["requested_signal"] = "ll-dv"
-        self.assertEqual(
-            matrix.observe(NAME, item), matrix.Reading(SDR, "requested=ll-dv")
-        )
+        reading = matrix.observe(NAME, item)
+        self.assertEqual(reading.state, SDR)
+        self.assertEqual(reading.detail, "requested=ll-dv")
+        self.assertFalse(reading.warning)
+        self.assertIn("IPC only", reading.evidence)
         del item["render_status"]["hdr_enabled"]
         self.assertEqual(matrix.observe(NAME, item).state, "unknown")
 
@@ -255,6 +331,86 @@ class ObservationTests(unittest.TestCase):
         self.assertRegex(text, r"119.88/on/hdr10 +committed=2")
 
 
+class ReadbackTests(unittest.TestCase):
+    def test_missing_or_mismatched_fields_cannot_verify(self):
+        for section, key, value, reason in [
+            ("niri", "scanout_node", "/dev/dri/card2", "scanout_node"),
+            (
+                "niri",
+                "mode",
+                sample(HDR)["render_status"]["last_frame"]["mode"],
+                "mode",
+            ),
+            ("niri", "committed_signal", "hdr10", "committed_signal"),
+            ("niri", "hdmi_link_mode", "explicit", "hdmi_link_mode"),
+            ("check", "status", "unknown", "DRM check"),
+            ("check", "status", "mismatch", "DRM check"),
+            ("crtc", "active", False, "CRTC active"),
+            ("crtc", "vrr_enabled", False, "CRTC VRR"),
+            ("crtc", "vrr_enabled", 1, "CRTC VRR"),
+        ]:
+            for missing in (False, True):
+                with self.subTest(key=key, value=value, missing=missing):
+                    data = driver_recording(DV, DV)
+                    for item in data["samples"]:
+                        fields = item["readback"][section]
+                        if missing:
+                            del fields[key]
+                        else:
+                            fields[key] = value
+                    self.assertIn(reason, matrix.observe(NAME, item).warning)
+                    code, text = evaluate(data, "--sequence", DV)
+                    self.assertEqual(code, 1)
+                    self.assertIn("x2 240/on/ll-dv unverified", text)
+
+    def test_no_readback_or_missing_physical_state(self):
+        code, text = evaluate(recording(DV, DV), "--readback", "--sequence", DV)
+        self.assertEqual(code, 1)
+        self.assertIn("missing HDMI readback", text)
+        data = driver_recording(DV, DV)
+        for item in data["samples"]:
+            item["readback"]["physical"] = None
+        code, text = evaluate(data, "--sequence", DV)
+        self.assertEqual(code, 1)
+        self.assertIn("physical state", text)
+        item["readback"] = None
+        self.assertTrue(matrix.observe(NAME, item).warning)
+
+    def test_legacy_mode_needs_matching_readback_for_strict_verification(self):
+        for data in (recording(DV, DV), driver_recording(DV, DV)):
+            for item in data["samples"]:
+                del item["render_status"]["last_frame"]["mode"]
+            code, text = evaluate(data, "--sequence", DV)
+            if "readback" in item:
+                self.assertEqual(code, 0)
+                self.assertIn("confirmed by DRM readback", text)
+            else:
+                self.assertEqual(code, 1)
+                self.assertIn("output configuration only (not cross-checked)", text)
+                self.assertIn(DV, text)
+
+    def test_physical_changes_break_stability_and_false_is_not_unknown(self):
+        data = driver_recording(SDR, SDR)
+        data["samples"][1]["readback"]["physical"].update(frl=False, dsc=False)
+        code, text = evaluate(data, "--sequence", SDR)
+        self.assertEqual(code, 1)
+        self.assertIn("FRL=no DSC active=no", text)
+        self.assertIn("CRTC active=yes VRR=no", text)
+        self.assertIn("committed=2 unverified=2", text)
+
+    def test_no_mixed_evidence_or_missing_scanout_identity(self):
+        data = driver_recording(HDR, HDR, SDR, SDR)
+        data["samples"][2:] = recording(SDR, SDR, start=3)["samples"]
+        code, text = evaluate(data, "--sequence", HDR, SDR)
+        self.assertEqual(code, 1)
+        self.assertIn("mixed IPC-only and HDMI readback", text)
+        self.assertIn("missing HDMI readback", text)
+        self.assertIn(f"{HDR} -> {SDR} x1 stable=0 unverified=1", text)
+        for item in data["samples"]:
+            del item["render_status"]["scanout_node"]
+            self.assertIn("scanout_node", matrix.observe(NAME, item).warning)
+
+
 class SequenceTests(unittest.TestCase):
     def test_all_18_cells_twice(self):
         states = [
@@ -270,6 +426,19 @@ class SequenceTests(unittest.TestCase):
         self.assertIn("Observed switches=35", text)
         self.assertIn("PASS 36 stable steps", text)
 
+    def test_only_changes_inside_each_recording_count_as_switches(self):
+        first = recording(SDR, SDR, HDR, HDR)
+        second = recording(DV, DV, SDR, SDR, start=5)
+        out = StringIO()
+        with redirect_stdout(out):
+            code = matrix.report(NAME, [first, second], [SDR, HDR, DV, SDR])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("Observed switches=2 within recordings", text)
+        self.assertIn(f"{SDR} -> {HDR} x1 stable=1", text)
+        self.assertIn(f"{DV} -> {SDR} x1 stable=1", text)
+        self.assertIn(f"{HDR} -> {DV} x1\n", text)
+
     def test_closed_cycles_across_independent_recordings(self):
         files = {
             str(i): recording(s, s, start=2 * i + 1)
@@ -282,7 +451,9 @@ class SequenceTests(unittest.TestCase):
         ):
             code, text = run("--evaluate", *files, *plan)
             self.assertEqual(code, 0)
-            self.assertIn(f"{DV} -> {SDR} x2 stable=2 unverified=0", text)
+            self.assertIn("Observed switches=0 within recordings", text)
+            self.assertIn("transitions in gaps unobserved", text)
+            self.assertIn(f"{DV} -> {SDR} x2\n", text)
             self.assertIn("PASS 7 stable steps", text)
             code, text = run("--evaluate", *list(files)[:-1], *plan)
             self.assertEqual(code, 1)
@@ -309,6 +480,21 @@ class SequenceTests(unittest.TestCase):
         code, text = evaluate(recording(DV, DV, HDR, HDR), "--sequence", HDR, DV)
         self.assertEqual(code, 1)
         self.assertIn(f"expected {HDR}, got {DV}", text)
+
+    def test_same_connector_on_another_gpu_is_rejected(self):
+        first = recording(SDR, SDR)
+        second = recording(HDR, HDR, start=3)
+        for item in second["samples"]:
+            item["render_status"]["scanout_node"] = "/dev/dri/card2"
+        for captures in (
+            [first, second],
+            [{"output": NAME, "samples": first["samples"] + second["samples"]}],
+        ):
+            with (
+                self.assertRaisesRegex(ValueError, "changed scanout_node"),
+                redirect_stdout(StringIO()),
+            ):
+                matrix.report(NAME, captures, [SDR, HDR])
 
     def test_mixed_outputs_and_replayed_evidence_rejected(self):
         data = recording(SDR, SDR)

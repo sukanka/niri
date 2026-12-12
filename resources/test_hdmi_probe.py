@@ -140,6 +140,8 @@ class ProbeTests(unittest.TestCase):
             "scanout_node": "/dev/dri/card7",
             "render_node": "/dev/dri/renderD129",
             "hdr_signal": "ll-dv",
+            "last_frame": {"direct_scanout": False},
+            "vrr_enabled": True,
             "hdr_details": {
                 "requested_signal": "ll-dv",
                 "framebuffer_format": "AB30",
@@ -149,7 +151,13 @@ class ProbeTests(unittest.TestCase):
             },
         }
 
-    def cli(self, drm, edid=EDID, rows=None):
+    def cli(self, drm, edid=EDID, rows=None, active=True):
+        if isinstance(drm, str):
+            drm = "Connectors:\n" + drm.replace(
+                "72 71 connected HDMI-A-1 700x390 1 71\n",
+                "72 71 connected HDMI-A-1 700x390 1 71\n  21 CRTC_ID:\n    value: 200\n",
+            )
+            drm += f"\nCRTCs:\n200 802 (0,0) (3840x2160)\n  23 ACTIVE:\n    value: {int(active)}\n  25 VRR_ENABLED:\n    value: 1\n"
         other = {"name": "HDMI-A-10", "scanout_node": "/dev/dri/card0"}
         replies = [
             json.dumps({"HDMI-A-10": other, "HDMI-A-1": self.output}),
@@ -175,14 +183,25 @@ class ProbeTests(unittest.TestCase):
 
     def test_matches_connector_and_never_promotes_requests_or_capabilities(self):
         wrong = connector(name="HDMI-A-10", number="44", hdr=HDR10)
-        code, report = self.cli(wrong + connector() + connector(name="DP-1", color=0))
+        code, report = self.cli(
+            wrong + connector() + connector(name="DP-1", number="73", color=0)
+        )
         self.assertEqual(code, 0)
         self.assertEqual(
             self.calls,
             [
                 ("niri", "msg", "--json", "outputs"),
                 ("niri", "msg", "--json", "render-status"),
-                ("modetest", "-M", "nvidia-drm", "-D", "/dev/dri/card7", "-c"),
+                (
+                    "modetest",
+                    "-M",
+                    "nvidia-drm",
+                    "-D",
+                    "/dev/dri/card7",
+                    "-a",
+                    "-c",
+                    "-p",
+                ),
                 ("edid-decode", "/sys/class/drm/card7-HDMI-A-1/edid"),
             ],
         )
@@ -218,6 +237,19 @@ class ProbeTests(unittest.TestCase):
         self.row["hdr_signal"] = "hdr10"
         self.row["hdr_enabled"] = True
         self.assertEqual(self.cli(connector(vsif="", hdr=HDR10))[0], 0)
+
+    def test_stale_outputs_do_not_prove_an_active_link(self):
+        with patch.object(probe, "physical_link") as read:
+            code, data = self.cli(connector(), active=False)
+            self.assertEqual(code, 2)
+            self.assertFalse(data["crtc"]["active"])
+            self.row["last_frame"] = None
+            self.assertEqual(self.cli(connector())[0], 2)
+            self.row["last_frame"] = {
+                "mode": dict(self.output["modes"][1], refresh_rate=240000)
+            }
+            self.assertEqual(self.cli(connector())[0], 2)
+            read.assert_not_called()
 
     def test_missing_tools_and_timeout(self):
         code, report = self.cli(connector(), FileNotFoundError("edid-decode"))

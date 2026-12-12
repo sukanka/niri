@@ -29,7 +29,7 @@ def query(command):
     )
 
 
-def sample(name):
+def sample(name, readback=False):
     outputs = query("outputs")
     statuses = query("render-status")
     if not isinstance(outputs, dict) or not isinstance(statuses, list):
@@ -44,19 +44,24 @@ def sample(name):
             raise ValueError(f"invalid outputs entry for {name}")
         keys = ("name", "modes", "current_mode", "vrr_supported", "vrr_enabled")
         output = {key: output[key] for key in keys if key in output}
-    return {
-        "time_ns": time.time_ns(),
-        "output": output,
-        "render_status": matches[0] if matches else None,
-    }
+    item = {"output": output, "render_status": matches[0] if matches else None}
+    if readback:
+        if __package__:
+            from .hdmi_probe import probe
+        else:
+            from hdmi_probe import probe
+
+        item["readback"] = probe(name)
+    item["time_ns"] = time.time_ns()
+    return item
 
 
-def capture(name, count, interval):
+def capture(name, count, interval, readback=False):
     samples = []
     for i in range(count):
         if i:
             time.sleep(interval)
-        samples.append(sample(name))
+        samples.append(sample(name, readback))
     return {"output": name, "samples": samples}
 
 
@@ -72,9 +77,70 @@ class Reading:
     detail: str
     fallback_from: str = ""
     warning: str = ""
+    evidence: str = ""
 
 
-def observe(name, item):
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def scanout_node(item):
+    node = as_dict(item.get("render_status")).get("scanout_node")
+    return node if isinstance(node, str) and node.strip() else None
+
+
+def timing(mode):
+    mode = as_dict(mode)
+    values = mode.get("width"), mode.get("height"), mode.get("refresh_rate")
+    return values if all(type(v) is int for v in values) else None
+
+
+def readback_status(data, node, mode, vrr, signal, link):
+    data = as_dict(data)
+    niri = as_dict(data.get("niri"))
+    crtc = as_dict(data.get("crtc"))
+    check = as_dict(data.get("check")).get("status")
+    physical = as_dict(data.get("physical"))
+
+    # The probe samples niri again. A successful DRM check can belong to another state.
+    issues = []
+    if not node or niri.get("scanout_node") != node:
+        issues.append("scanout_node")
+    if timing(niri.get("mode")) != mode:
+        issues.append("mode")
+    if niri.get("committed_signal") != signal:
+        issues.append("committed_signal")
+    if niri.get("hdmi_link_mode") != link:
+        issues.append("hdmi_link_mode")
+    if crtc.get("active") is not True:
+        issues.append("CRTC active")
+    if crtc.get("vrr_enabled") is not vrr:
+        issues.append("CRTC VRR")
+    if check != "ok":
+        issues.append("DRM check")
+
+    def flag(value):
+        return "yes" if value is True else "no" if value is False else "unknown"
+
+    bpc = physical.get("bpc")
+    fmt = physical.get("format")
+    chroma = physical.get("chroma")
+    bpc = bpc if type(bpc) is int and bpc > 0 else "unknown"
+    fmt = fmt if isinstance(fmt, str) and fmt else "unknown"
+    chroma = chroma if isinstance(chroma, str) and chroma else "unknown"
+    frl = flag(physical.get("frl"))
+    dsc = flag(physical.get("dsc"))
+    if all(v == "unknown" for v in (bpc, fmt, chroma, frl, dsc)):
+        issues.append("physical state")
+    evidence = (
+        f"HDMI readback DRM check={check or 'unknown'} "
+        f"CRTC active={flag(crtc.get('active'))} VRR={flag(crtc.get('vrr_enabled'))} "
+        f"physical bpc={bpc} format={fmt} chroma={chroma} FRL={frl} DSC active={dsc}"
+    )
+    return evidence, issues
+
+
+def observe(name, item, readback=False):
     output = item.get("output")
     status = item.get("render_status")
     for entry in (output, status):
@@ -92,24 +158,15 @@ def observe(name, item):
     index = output.get("current_mode")
     if not (isinstance(modes, list) and type(index) is int and 0 <= index < len(modes)):
         return Reading("unknown", "invalid or missing current_mode")
-    mode = modes[index]
-    fields = ("width", "height", "refresh_rate")
-    if not isinstance(mode, dict) or any(type(mode.get(k)) is not int for k in fields):
+    mode = timing(modes[index])
+    if mode is None:
         return Reading("unknown", "incomplete mode")
     # outputs can already reflect a pending modeset. Older frames omit mode.
-    if has_mode:
-        submitted = frame["mode"]
-        if not isinstance(submitted, dict) or any(
-            type(submitted.get(k)) is not int or submitted[k] != mode[k] for k in fields
-        ):
-            return Reading(
-                "unknown", "mode mismatch between outputs and submitted frame"
-            )
-    rate = mode["refresh_rate"]
-    if (mode["width"], mode["height"]) != (3840, 2160) or rate not in RATES:
-        return Reading(
-            "skipped", f"{mode['width']}x{mode['height']} at {rate} mHz outside matrix"
-        )
+    if has_mode and timing(frame["mode"]) != mode:
+        return Reading("unknown", "mode mismatch between outputs and submitted frame")
+    width, height, rate = mode
+    if (width, height) != (3840, 2160) or rate not in RATES:
+        return Reading("skipped", f"{width}x{height} at {rate} mHz outside matrix")
     if not isinstance(frame, dict):
         return Reading("unknown", "no submitted frame for this output")
     vrr = status.get("vrr_enabled")
@@ -126,8 +183,7 @@ def observe(name, item):
             "unknown", f"{prefix}missing or inconsistent committed HDR state"
         )
 
-    hdr = status.get("hdr_details")
-    hdr = hdr if isinstance(hdr, dict) else {}
+    hdr = as_dict(status.get("hdr_details"))
     requested = hdr.get("requested_signal")
     note = f"requested={requested or 'unknown'}"
     fallback_from = warning = ""
@@ -168,17 +224,42 @@ def observe(name, item):
                 warning = "inconsistent HDMI link fallback"
     elif any(value is not None for value in (link, bpc, fmt, link_fallback)):
         warning = "LLDV link fields present on another signal"
-    return Reading(prefix + signal, note, fallback_from, warning)
+    node = scanout_node(item)
+    warnings = [warning] if warning else []
+    matched = False
+    if "readback" in item:
+        evidence, issues = readback_status(
+            item["readback"], node, mode, vrr, signal, link
+        )
+        matched = not issues
+        if issues:
+            warnings.append(
+                "missing or mismatched readback fields: " + ", ".join(issues)
+            )
+    else:
+        evidence = "IPC only, physical HDMI signal, format and bit depth=unknown  DSC active=unknown"
+        if readback:
+            warnings.append("missing HDMI readback")
+        if not node:
+            warnings.append("missing scanout_node")
+    if not has_mode:
+        if matched:
+            note += " mode=output configuration confirmed by DRM readback"
+        else:
+            warnings.append("mode from output configuration only (not cross-checked)")
+    return Reading(prefix + signal, note, fallback_from, ", ".join(warnings), evidence)
 
 
-def report(name, captures, expected):
+def report(name, captures, expected, readback=False):
     print(f"{name} 3840x2160  Hz/VRR/committed signal")
-    print("Stable = at least two consecutive matching IPC samples in one recording.")
-    print("Physical HDMI signal, format and bit depth=unknown  DSC active=unknown")
+    print("Stable = at least two consecutive matching samples in one recording.")
     rows = defaultdict(Counter)
     observed = []
     switches = Counter()
     stable_switches = Counter()
+    gaps = Counter()
+    node = None
+    sources = set()
     previous_verified = False
     previous_time = -1
     verified = True
@@ -194,8 +275,19 @@ def report(name, captures, expected):
             if item["time_ns"] <= previous_time:
                 raise ValueError("samples must be in strictly increasing time order")
             previous_time = item["time_ns"]
+            current = scanout_node(item)
+            if current and node and current != node:
+                raise ValueError(
+                    f"{name} changed scanout_node from {node} to {current}"
+                )
+            node = current or node
+            sources.add("readback" in item)
 
-        for reading, group in groupby(observe(name, item) for item in samples):
+        # Partial recordings must not silently downgrade individual runs to IPC only.
+        require_readback = readback or any("readback" in item for item in samples)
+        first = True
+        readings = (observe(name, item, require_readback) for item in samples)
+        for reading, group in groupby(readings):
             count = sum(1 for _ in group)
             state = reading.state
             stable = state in MATRIX and count >= 2 and not reading.warning
@@ -208,28 +300,45 @@ def report(name, captures, expected):
             if reading.fallback_from:
                 rows[reading.fallback_from]["fallback"] += count
             print(f"#{number} x{count} {state} {result} {reading.detail}")
+            if reading.evidence:
+                print(f"  {reading.evidence}")
             if reading.warning:
                 print(f"  warning: {reading.warning}")
             if not observed or observed[-1] != state:
                 if observed and observed[-1] in MATRIX and state in MATRIX:
                     edge = (observed[-1], state)
-                    switches[edge] += 1
-                    if previous_verified and run_verified:
-                        stable_switches[edge] += 1
+                    if first:
+                        gaps[edge] += 1
+                    else:
+                        switches[edge] += 1
+                        if previous_verified and run_verified:
+                            stable_switches[edge] += 1
                 observed.append(state)
+            first = False
             previous_verified = run_verified
 
-    print("Matrix (committed/fallback samples, stable/unverified runs)")
+    if len(sources) > 1:
+        print("Warning: mixed IPC-only and HDMI readback samples")
+        verified = False
+    print(
+        f"Matrix for {node or 'unknown GPU'} (committed/fallback samples, stable/unverified runs)"
+    )
     for state in MATRIX:
         row = rows[state]
         summary = " ".join(f"{key}={value}" for key, value in row.items())
         print(f"  {state:<18} {summary or 'skipped (no sample)'}")
-    print(f"Observed switches={sum(switches.values())}")
+    print(f"Observed switches={sum(switches.values())} within recordings")
     for (start, end), count in switches.items():
         confirmed = stable_switches[start, end]
         print(
             f"  {start} -> {end} x{count} stable={confirmed} unverified={count - confirmed}"
         )
+    if gaps:
+        print(
+            "Between recordings, ordered endpoints only (transitions in gaps unobserved)"
+        )
+        for (start, end), count in gaps.items():
+            print(f"  {start} -> {end} x{count}")
     if expected:
         for step, (want, got) in enumerate(zip_longest(expected, observed), 1):
             if want != got:
@@ -246,10 +355,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__,
         allow_abbrev=False,
-        epilog="With --sequence, every step needs two matching samples in one recording. "
-        "Exit 1 on a mismatch, unverified run or signal fallback. Exit 2 on invalid input or IPC failure.",
+        epilog="With --sequence, each step needs two matching samples in one recording "
+        "and a submitted mode or matching DRM readback. Only endpoint order is checked "
+        "across recordings. Exit 1 on a mismatch, unverified run or signal fallback. "
+        "Exit 2 on invalid input or sampling failure.",
     )
     parser.add_argument("--output", required=True, help="exact connector name")
+    parser.add_argument(
+        "--readback",
+        action="store_true",
+        help="sample HDMI driver state, or require saved readback for offline verification",
+    )
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--capture", action="store_true", help="write JSON to stdout")
     source.add_argument(
@@ -298,13 +414,22 @@ def main(argv=None):
         if args.evaluate:
             recordings = (read_capture(path) for path in args.evaluate)
         else:
-            recording = capture(args.output, args.samples or 3, args.interval or 0.5)
+            recording = capture(
+                args.output, args.samples or 3, args.interval or 0.5, args.readback
+            )
             if args.capture:
                 print(json.dumps(recording))
                 return 0
             recordings = [recording]
-        return report(args.output, recordings, expected)
-    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return report(args.output, recordings, expected, args.readback)
+    except (
+        ImportError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as error:
         parser.error(str(error))
 
 

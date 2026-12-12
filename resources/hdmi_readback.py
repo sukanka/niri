@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 SYS_DRM = Path("/sys/class/drm")
+NV_GPUS = Path("/proc/driver/nvidia/gpus")
 NV_MODESET = Path("/proc/driver/nvidia-modeset")
 DEBUG_DRI = Path("/sys/kernel/debug/dri")
 
@@ -22,16 +23,22 @@ def _field(text, key, sep=":"):
     return values[0].strip() if values else ""
 
 
-def _nv_records(text, record):
-    device = port = ""
-    for key, value, body in _blocks(text, rf"deviceId|connector|{record}"):
-        value = value.strip()
-        if key == "deviceId":
-            device, port = value, ""
-        elif key == "connector":
-            port = value
-        elif device.isdecimal():
-            yield (device, value), port, body
+def _sole_nvidia_gpu(card):
+    # Neither the DRM index nor the NVIDIA device minor identifies an RM instance.
+    pci = (SYS_DRM / card / "device").resolve(strict=True).name
+    return (
+        re.fullmatch(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", pci)
+        and list(NV_GPUS.iterdir()) == [NV_GPUS / pci]
+        and (NV_GPUS / pci).is_dir()
+    )
+
+
+def _nv_device(path):
+    devices = list(_blocks(path.read_text(), "deviceId"))
+    if len(devices) != 1 or not devices[0][1].strip().isdecimal():
+        raise ValueError("expected one NVKMS device")
+    _, device, body = devices[0]
+    return device.strip(), body
 
 
 def _nv_target(edid, dpys):
@@ -44,8 +51,12 @@ def _nv_target(edid, dpys):
         return None
 
     matches = []
-    for identity, port, body in _nv_records(dpys, "dpy"):
-        label = identity[1]
+    port = ""
+    for key, label, body in _blocks(dpys, "connector|dpy"):
+        label = label.strip()
+        if key == "connector":
+            port = label
+            continue
         if not re.fullmatch(r"HDMI-[0-9]+", port):
             continue
         if label != port and not label.endswith(f" ({port})"):
@@ -56,34 +67,53 @@ def _nv_target(edid, dpys):
         # NVKMS may include more extension blocks than DRM (e.g. 384 vs 256 bytes).
         data = bytes.fromhex(fields[1])
         if len(data) % 128 == 0 and data.startswith(edid):
-            matches.append(identity)
+            matches.append(label)
     return matches[0] if len(matches) == 1 else None
 
 
-def _same_mode(value, mode):
+def _same_mode(value, mode, sections):
     match = re.fullmatch(r"(\d+)\s*x\s*(\d+)\s*@\s*(\d+(?:\.\d{1,4})?)\s*Hz", value)
     if not match:
         return False
     # NVKMS prints 0.1 mHz units, niri reports integer mHz. No relative tolerance.
     return (
-        int(match[1]) == mode["width"]
+        int(match[1]) * sections == mode["width"]
         and int(match[2]) == mode["height"]
         and abs(Decimal(match[3]) * 1000 - mode["refresh_rate"]) <= 1
     )
 
 
 def _nvidia(card, name, mode):
+    if not _sole_nvidia_gpu(card):
+        return {}
+    device, dpys = _nv_device(NV_MODESET / "dpys")
     edid = (SYS_DRM / f"{card}-{name}" / "edid").read_bytes()
-    target = _nv_target(edid, (NV_MODESET / "dpys").read_text())
+    target = _nv_target(edid, dpys)
     if target is None:
         return {}
     path = NV_MODESET / "heads"
-    heads = _nv_records(path.read_text(), r"head [0-9]+")
-    matches = [body for identity, _, body in heads if identity == target]
-    if len(matches) != 1 or not _same_mode(_field(matches[0], "mode"), mode):
+    head_device, heads = _nv_device(path)
+    if head_device != device:
         return {}
-
-    body = matches[0]
+    matches = [
+        (key, body.strip())
+        for key, label, body in _blocks(heads, r"head [0-9]+")
+        if label.strip() == target
+    ]
+    if len(matches) not in (1, 2):
+        return {}
+    key, body = matches[0]
+    if len(matches) == 2:
+        # NVKMS 2Heads1OR splits width and pixel clock equally, preserving Hz.
+        # GetFree2Heads1ORHeadsMask permits only these hardware pairs.
+        other_key, other_body = matches[1]
+        if {key, other_key} not in (
+            {"head 0", "head 1"},
+            {"head 2", "head 3"},
+        ) or body != other_body:
+            return {}
+    if not _same_mode(_field(body, "mode"), mode, len(matches)):
+        return {}
     protocol = _field(body, "protocol")
     if protocol not in ("HDMI FRL", "HDMI FRL (DSC)", "TMDS"):
         return {}
@@ -92,8 +122,12 @@ def _nvidia(card, name, mode):
         "frl": protocol != "TMDS",
         "dsc": protocol.endswith(" (DSC)"),
     }
+    # The NVKMS string (including "None") is independent of DRM VRR_ENABLED.
+    if vrr := _field(body, "vrr mode"):
+        result["vrr_mode"] = vrr
+    depth_text = _field(body, "depth")
     depth = re.fullmatch(
-        r"(\d{2})bpp (4:4:4|4:2:2|4:2:0)(?: \((?:hw|sw)\))?", _field(body, "depth")
+        r"(\d{2})bpp (4:4:4|4:2:2|4:2:0)(?: \((?:hw|sw)\))?", depth_text
     )
     if depth:
         bpp, chroma = int(depth[1]), depth[2]
@@ -107,6 +141,13 @@ def _nvidia(card, name, mode):
             result.update(bpc=depths[bpp], chroma=chroma)
             # 4:4:4 alone cannot distinguish RGB from YCbCr444.
             result["format"] = {"4:2:2": "YCbCr422", "4:2:0": "YCbCr420"}.get(chroma)
+    # nvHdmiFrlQueryConfigOneColorFormatAndBpc requires DSC or hardware 4:2:0.
+    if len(matches) == 2 and (
+        not result["frl"]
+        or "bpc" not in result
+        or not (result["dsc"] or depth_text.endswith("4:2:0 (hw)"))
+    ):
+        return {}
     return result
 
 
