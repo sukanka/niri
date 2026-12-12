@@ -306,6 +306,7 @@ class ObservationTests(unittest.TestCase):
         code, text = evaluate(data, "--sequence", DV)
         self.assertEqual(code, 0)
         self.assertIn("HDMI request=automatic link fallback=explicit rejected", text)
+        self.assertIn("(mode, VRR and signal only). HDMI link fallback samples=2", text)
         self.assertIn("bit depth=unknown  DSC active=unknown", text)
         self.assertNotIn("12 bpc", text)
         self.assertIn("committed=2 stable=1", text)
@@ -436,6 +437,7 @@ class ReadbackTests(unittest.TestCase):
             text,
         )
         self.assertIn("PASS 1 stable step", text)
+        self.assertIn("DV 4:4:4 depth mismatch=2 unverified=0 samples", text)
 
     def test_dv_edid_depth_match_differs_from_unverified_evidence(self):
         data = dv_recording(12, 12, DV, DV)

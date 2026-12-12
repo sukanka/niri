@@ -304,6 +304,7 @@ def report(name, captures, expected, readback=False):
     gaps = Counter()
     dv = Counter()
     dv_notes = Counter()
+    link_fallbacks = 0
     node = None
     sources = set()
     previous_verified = False
@@ -335,6 +336,9 @@ def report(name, captures, expected, readback=False):
             sources.add("readback" in item)
             reading = observe(name, item, require_readback)
             readings.append(reading)
+            details = as_dict(as_dict(item.get("render_status")).get("hdr_details"))
+            if details.get("hdmi_link_fallback_reason"):
+                link_fallbacks += 1
             result = dv_444_status(item, reading)
             kind = result["status"]
             if kind != "n/a":
@@ -417,7 +421,11 @@ def report(name, captures, expected, readback=False):
         if not verified:
             print("FAIL unverified run or signal fallback")
             return 1
-        print(f"PASS {len(expected)} stable step{'s' if len(expected) != 1 else ''}")
+        print(
+            f"PASS {len(expected)} stable step{'s' if len(expected) != 1 else ''} "
+            f"(mode, VRR and signal only). HDMI link fallback samples={link_fallbacks}. "
+            f"DV 4:4:4 depth mismatch={dv['mismatch']} unverified={dv['unverified']} samples."
+        )
     return 0
 
 
