@@ -2964,18 +2964,22 @@ impl Tty {
             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
         }
 
-        // Only build color transforms for window surfaces that can reach a plane this frame.
-        // Changes to off-screen windows must not invalidate Smithay's failed-plane cache.
+        // Forced composition cannot use any plane transforms. Clear Smithay's previous
+        // map but skip the element scan and the second walk over all window surfaces.
+        let force_composition = linear || blend_ll_dv || surface.hdr_vsif_recovery.in_progress();
         #[allow(clippy::mutable_key_type)] // Id's Eq/Hash are stable.
-        let candidates = wayland_scanout_candidates(&mut renderer, &elements);
-        #[allow(clippy::mutable_key_type)] // Id's Eq/Hash are stable.
-        let transforms = niri.scanout_color_transforms(
-            output,
-            &candidates,
-            blend_hdr,
-            scanout_ref_lum,
-            peak_luminance,
-        );
+        let transforms = if force_composition {
+            HashMap::new()
+        } else {
+            let candidates = wayland_scanout_candidates(&mut renderer, &elements);
+            niri.scanout_color_transforms(
+                output,
+                &candidates,
+                blend_hdr,
+                scanout_ref_lum,
+                peak_luminance,
+            )
+        };
 
         // Planes whose color pipelines can't apply the PQ encode (nvidia's always end in linear
         // light) can still scan out a single fullscreen surface by moving the encode behind
@@ -2987,9 +2991,7 @@ impl Tty {
                 .as_ref()
                 .is_some_and(|props| props.previous_blob.is_some());
         let post_blend = (blend_hdr
-            && !linear
-            && !blend_ll_dv
-            && !surface.hdr_vsif_recovery.in_progress()
+            && !force_composition
             && !gamma_in_use
             && self.config.borrow().debug.scanout_post_blend_encode)
             .then(|| blend::hdr_post_blend_encode(peak_luminance));
@@ -3050,7 +3052,7 @@ impl Tty {
             if debug.disable_cursor_plane {
                 flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
             }
-            if linear || blend_ll_dv || surface.hdr_vsif_recovery.in_progress() {
+            if force_composition {
                 // Linear composition must include all planes, even the cursor,
                 // so all alpha blending happens before the one PQ encode.
                 // Keep experimental LLDV and VSIF recovery on a compositor buffer
@@ -3065,7 +3067,7 @@ impl Tty {
                 flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
             }
 
-            if blend_hdr {
+            if blend_hdr && !force_composition {
                 // The cursor plane is filled without going through GLES; its contents get a
                 // CPU blend-space encode on every cursor image change instead (see
                 // set_cursor_buffer_transform above). A composited cursor is an extra
