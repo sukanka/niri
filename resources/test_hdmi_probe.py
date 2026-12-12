@@ -164,6 +164,7 @@ class ProbeTests(unittest.TestCase):
         output = StringIO()
         with (
             patch.object(Path, "readlink", return_value=Path("drivers/nvidia")),
+            patch.object(Path, "read_bytes", side_effect=PermissionError),
             patch.object(Path, "read_text", return_value="72\n"),
             patch.object(subprocess, "run", side_effect=commands) as run,
             redirect_stdout(output),
@@ -248,12 +249,17 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(self.cli(None)[0], 2)
         self.assertEqual(len(self.calls), 1)
 
-    def test_only_current_bpc_is_driver_readback(self):
-        with patch.object(Path, "read_text", return_value="Current: 10\nMaximum: 12\n"):
-            link = probe.physical_link("amdgpu", "card7", "HDMI-A-1")
-            self.assertEqual(link["bpc"], 10)
-        with patch.object(Path, "read_text", side_effect=PermissionError):
-            self.assertIsNone(probe.physical_link("amdgpu", "card7", "HDMI-A-1")["bpc"])
+    def test_readback_uses_the_selected_card_connector_and_mode(self):
+        with patch.object(
+            probe, "physical_link", return_value={"bpc": 10, "dsc": True}
+        ) as read:
+            code, report = self.cli(connector())
+        self.assertEqual(code, 0)
+        read.assert_called_once_with(
+            "nvidia-drm", "card7", "HDMI-A-1", report["niri"]["mode"]
+        )
+        self.assertEqual(report["physical"]["bpc"], 10)
+        self.assertTrue(report["physical"]["dsc"])
 
 
 if __name__ == "__main__":

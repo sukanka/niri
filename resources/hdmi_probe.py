@@ -9,6 +9,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from .hdmi_readback import physical_link
+else:
+    from hdmi_readback import physical_link
+
 SYS_DRM = Path("/sys/class/drm")
 VSIF = "NV_HDMI_VSIF_METADATA"
 HDR = "HDR_OUTPUT_METADATA"
@@ -163,21 +168,6 @@ def check_signal(signal, props):
     return {"status": status, "mismatches": errors, "unknown": unknown}
 
 
-def physical_link(driver, card, name):
-    # NVIDIA 620 exposes writable connector settings, including 'auto', but no
-    # resolved link values in modetest. Only use explicit current driver readouts.
-    link = {"bpc": None, "format": None, "frl": None, "dsc": None}
-    if driver == "amdgpu":
-        path = Path("/sys/kernel/debug/dri") / card[4:] / name / "amdgpu_current_bpc"
-        try:
-            current = re.search(r"(?m)^Current:\s*(\d+)\s*$", path.read_text())
-        except OSError:
-            return link
-        if current and int(current[1]) > 0:
-            link.update(bpc=int(current[1]), bpc_source=path.name)
-    return link
-
-
 def parse_edid(text):
     def field(pattern):
         match = re.search(r"(?m)^[ \t]*" + pattern, text)
@@ -238,7 +228,7 @@ def probe(name):
         "connector_id": connector_id,
         "drm": props,
         "check": check_signal(niri["committed_signal"], props),
-        "physical": physical_link(driver, card, name),
+        "physical": physical_link(driver, card, name, niri["mode"]),
         "edid": parse_edid(edid),
         "rgb_4k240": rgb_4k240(),
         "warnings": warnings,
