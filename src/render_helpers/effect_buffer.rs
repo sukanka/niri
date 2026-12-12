@@ -8,14 +8,17 @@ use smithay::backend::renderer::gles::{GlesFrame, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::{
-    Color32F, ContextId, ErasedContextId, FrameContext as _, Offscreen as _, Renderer as _, Texture,
+    Color32F, ContextId, ErasedContextId, Frame as _, FrameContext as _, Renderer as _, Texture,
 };
 use smithay::utils::{Buffer, Logical, Physical, Scale, Size, Transform};
 
 use crate::backend::tty_renderer::TtyOffscreen;
 use crate::layer::mapped::LayerSurfaceRenderElement;
+use crate::render_helpers::blend::ContentColor;
 use crate::render_helpers::blur::{Blur, BlurOptions, VulkanBlur};
-use crate::render_helpers::renderer::{NiriCaptureRenderer, NiriRenderer};
+use crate::render_helpers::renderer::{
+    create_intermediate, with_format_fallback, NiriCaptureRenderer, NiriRenderer,
+};
 
 #[derive(Debug)]
 pub struct EffectBuffer {
@@ -108,6 +111,10 @@ struct Offscreen {
     texture: TtyOffscreen,
     /// Id of the renderer context that the texture comes from.
     renderer_context_id: ErasedContextId,
+    /// Requested format, even if this device needed the 8-bit fallback.
+    format: Fourcc,
+    /// A commit can change color metadata without damaging any pixels.
+    colors: Vec<(usize, ContentColor)>,
     /// Scale of the texture.
     scale: Scale<f64>,
     /// Damage tracker for drawing to the texture.
@@ -252,12 +259,48 @@ impl EffectBuffer {
     {
         let _span = tracy_client::span!("EffectBuffer::prepare_offscreen");
 
+        let Elements::New(store) = &mut self.elements else {
+            // The stored elements have already been drained. Never replace the texture
+            // with an uninitialized allocation when a different renderer requests it.
+            let offscreen = self.offscreen.as_ref().context("missing effect contents")?;
+            ensure!(
+                offscreen.renderer_context_id == ContextId::erased(&renderer.context_id())
+                    && offscreen.texture.size() == self.size
+                    && offscreen.scale == self.scale,
+                "stale effect contents"
+            );
+            return Ok(());
+        };
+        // Xray layers are composed before the output frame. Keep the ordinary sRGB
+        // path allocation-free and only track non-default color descriptions.
+        let elements = R::elements(store);
+        let colors = elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, element)| match element {
+                LayerSurfaceRenderElement::Wayland(surface)
+                    if surface.content() != ContentColor::default() =>
+                {
+                    Some((i, surface.content()))
+                }
+                _ => None,
+            });
+        let format = if colors
+            .clone()
+            .any(|(_, color)| !matches!(color, ContentColor::Sdr { .. }))
+        {
+            Fourcc::Abgr16161616f
+        } else {
+            Fourcc::Abgr8888
+        };
+
         // Check if we need to create or recreate the texture.
         let size_string;
         let mut reason = "";
         if let Some(Offscreen {
             texture,
             renderer_context_id,
+            format: old_format,
             ..
         }) = &mut self.offscreen
         {
@@ -269,6 +312,9 @@ impl EffectBuffer {
                 );
                 reason = &size_string;
 
+                self.offscreen = None;
+            } else if *old_format != format {
+                reason = "layer precision changed";
                 self.offscreen = None;
             } else if !texture.is_unique_reference() {
                 reason = "not unique";
@@ -290,15 +336,18 @@ impl EffectBuffer {
             let span = tracy_client::span!("creating effect offscreen texture");
             span.emit_text(reason);
 
-            let texture = renderer
-                .create_buffer(Fourcc::Abgr8888, self.size)
-                .context("error creating texture")?;
+            let texture = with_format_fallback(format, |format| {
+                create_intermediate(renderer, format, self.size)
+            })
+            .context("error creating texture")?;
 
             let buffer_size = self.size.to_logical(1, Transform::Normal).to_physical(1);
             let damage = OutputDamageTracker::new(buffer_size, self.scale, Transform::Normal);
 
             self.offscreen.insert(Offscreen {
                 texture: R::wrap_offscreen(texture),
+                format,
+                colors: Vec::new(),
                 renderer_context_id: ContextId::erased(&renderer.context_id()),
                 scale: self.scale,
                 damage,
@@ -307,12 +356,11 @@ impl EffectBuffer {
             })
         };
 
-        // Recreate the damage tracker if the scale changes. We already recreate it for buffer size
-        // changes, and transform is always Normal.
-        if offscreen.scale != self.scale {
+        if offscreen.scale != self.scale || !colors.clone().eq(offscreen.colors.iter().copied()) {
             offscreen.scale = self.scale;
-
-            trace!("recreating damage tracker due to scale change");
+            offscreen.colors.clear();
+            offscreen.colors.extend(colors);
+            trace!("recreating damage tracker due to scale or color change");
             let buffer_size = self.size.to_logical(1, Transform::Normal).to_physical(1);
             offscreen.damage = OutputDamageTracker::new(buffer_size, self.scale, Transform::Normal);
 
@@ -320,17 +368,7 @@ impl EffectBuffer {
             offscreen.blurred = None;
         }
 
-        // Render the elements if any.
-        let mut store = match mem::take(&mut self.elements) {
-            Elements::New(store) => store,
-            x @ Elements::Unchanged(_) => {
-                // No redrawing necessary.
-                self.elements = x;
-                return Ok(());
-            }
-        };
-        let elements = R::elements(&mut store);
-
+        // Keep the inputs marked New until binding and rendering have both succeeded.
         let res = {
             let texture = R::unwrap_offscreen(&mut offscreen.texture)
                 .context("offscreen texture is from a different renderer")?;
@@ -352,6 +390,9 @@ impl EffectBuffer {
 
         // Clear and put the storage back.
         elements.clear();
+        let Elements::New(store) = mem::take(&mut self.elements) else {
+            unreachable!()
+        };
         self.elements = Elements::Unchanged(store);
 
         Ok(())
@@ -397,7 +438,7 @@ impl EffectBuffer {
         };
 
         blur.prepare_textures(
-            |fourcc, size| renderer.create_buffer(fourcc, size),
+            |fourcc, size| create_intermediate(renderer, fourcc, size),
             texture,
             self.blur_options,
         )
@@ -458,6 +499,10 @@ impl EffectBuffer {
     ) -> anyhow::Result<GlesTexture> {
         let offscreen = self.offscreen.as_mut().context("offscreen is missing")?;
 
+        ensure!(
+            offscreen.renderer_context_id == frame.context_id().erased(),
+            "wrong effect renderer"
+        );
         let TtyOffscreen::Gles(texture) = &offscreen.texture else {
             anyhow::bail!("offscreen texture is not a GLES texture");
         };
@@ -490,6 +535,10 @@ impl EffectBuffer {
     ) -> anyhow::Result<VulkanTexture> {
         let offscreen = self.offscreen.as_mut().context("offscreen is missing")?;
 
+        ensure!(
+            offscreen.renderer_context_id == frame.context_id().erased(),
+            "wrong effect renderer"
+        );
         let TtyOffscreen::Vulkan(texture) = &offscreen.texture else {
             anyhow::bail!("offscreen texture is not a Vulkan texture");
         };

@@ -9,10 +9,11 @@ use smithay::backend::renderer::vulkan::{
     CustomPass, CustomUniform, CustomUniformValue, VulkanFrame, VulkanPixelProgram, VulkanRenderer,
     VulkanTexture,
 };
-use smithay::backend::renderer::{ContextId, Offscreen as _, Renderer as _, Texture as _};
+use smithay::backend::renderer::{ContextId, Renderer as _, Texture};
 use smithay::gpu_span_location;
 use smithay::utils::{Buffer, Size};
 
+use crate::render_helpers::renderer::{create_intermediate, with_format_fallback};
 use crate::render_helpers::shaders::Shaders;
 
 #[derive(Debug)]
@@ -24,6 +25,7 @@ pub struct Blur {
     ///
     /// Created lazily and stored here to avoid recreating blur textures frequently.
     textures: Vec<GlesTexture>,
+    source_format: Option<Fourcc>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -97,6 +99,48 @@ impl BlurProgram {
     }
 }
 
+/// Keep the whole pyramid in one renderable format. Remember the source separately
+/// so that an 8-bit fallback is still a cache hit on the next frame.
+fn prepare_levels<T: Texture>(
+    textures: &mut Vec<T>,
+    source_format: &mut Option<Fourcc>,
+    source: &T,
+    options: BlurOptions,
+    unique: impl FnOnce(&mut T) -> bool,
+    mut create: impl FnMut(Fourcc, Size<i32, Buffer>) -> anyhow::Result<T>,
+) -> anyhow::Result<()> {
+    let size = source.size();
+    if *source_format != source.format()
+        || textures
+            .first_mut()
+            .is_some_and(|output| output.size() != size || !unique(output))
+    {
+        textures.clear();
+    }
+    *source_format = source.format();
+    let preferred = match source.format() {
+        Some(Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f) => Fourcc::Abgr16161616f,
+        _ => Fourcc::Abgr8888,
+    };
+    let format = textures
+        .first()
+        .and_then(Texture::format)
+        .unwrap_or(preferred);
+    let levels = options.passes.clamp(1, 31) as usize + 1;
+    textures.truncate(levels);
+    with_format_fallback(format, |format| {
+        if textures.first().is_some_and(|t| t.format() != Some(format)) {
+            textures.clear();
+        }
+        while textures.len() < levels {
+            let i = textures.len();
+            let level = Size::new(max(1, size.w >> i), max(1, size.h >> i));
+            textures.push(create(format, level)?);
+        }
+        Ok(())
+    })
+}
+
 impl Blur {
     pub fn new(renderer: &mut GlesRenderer) -> Option<Self> {
         let program = Shaders::get(renderer)?.blur.clone()?;
@@ -104,6 +148,7 @@ impl Blur {
             program,
             renderer_context_id: renderer.context_id(),
             textures: Vec::new(),
+            source_format: None,
         })
     }
 
@@ -119,52 +164,14 @@ impl Blur {
     ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("Blur::prepare_textures");
 
-        let passes = options.passes.clamp(1, 31) as usize;
-        let size = source.size();
-
-        if let Some(output) = self.textures.first_mut() {
-            let old_size = output.size();
-            if old_size != size {
-                trace!(
-                    "recreating textures: output size changed from {} × {} to {} × {}",
-                    old_size.w,
-                    old_size.h,
-                    size.w,
-                    size.h
-                );
-                self.textures.clear();
-            } else if !output.is_unique_reference() {
-                debug!("recreating textures: not unique",);
-                // We only need to recreate the output texture here, but this case shouldn't really
-                // happen anyway, and this is simpler.
-                self.textures.clear();
-            }
-        }
-
-        // Create any missing textures.
-        let mut w = size.w;
-        let mut h = size.h;
-        for i in 0..=passes {
-            let size = Size::new(w, h);
-            w = max(1, w / 2);
-            h = max(1, h / 2);
-
-            if self.textures.len() > i {
-                // This texture already exists.
-                continue;
-            }
-
-            // debug!("creating texture for step {i} sized {w} × {h}");
-
-            let texture: GlesTexture =
-                create_texture(Fourcc::Abgr8888, size).context("error creating texture")?;
-            self.textures.push(texture);
-        }
-
-        // Drop any no longer needed textures.
-        self.textures.drain(passes + 1..);
-
-        Ok(())
+        prepare_levels(
+            &mut self.textures,
+            &mut self.source_format,
+            source,
+            options,
+            GlesTexture::is_unique_reference,
+            |format, size| create_texture(format, size).context("error creating blur texture"),
+        )
     }
 
     pub fn render(
@@ -355,6 +362,7 @@ pub struct VulkanBlur {
     program: VulkanBlurProgram,
     /// Output texture followed by intermediate textures, large to small.
     textures: Vec<VulkanTexture>,
+    source_format: Option<Fourcc>,
 }
 
 impl VulkanBlur {
@@ -364,6 +372,7 @@ impl VulkanBlur {
             renderer_context_id: renderer.context_id(),
             program,
             textures: Vec::new(),
+            source_format: None,
         })
     }
 
@@ -379,48 +388,16 @@ impl VulkanBlur {
     ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("VulkanBlur::prepare_textures");
 
-        let passes = options.passes.clamp(1, 31) as usize;
-        let size = source.size();
-
-        if let Some(output) = self.textures.first_mut() {
-            let old_size = output.size();
-            if old_size != size {
-                trace!(
-                    "recreating textures: output size changed from {} × {} to {} × {}",
-                    old_size.w,
-                    old_size.h,
-                    size.w,
-                    size.h
-                );
-                self.textures.clear();
-            } else if !output.is_unique_reference() {
-                debug!("recreating textures: not unique");
-                self.textures.clear();
-            }
-        }
-
-        // Create any missing textures.
-        let mut w = size.w;
-        let mut h = size.h;
-        for i in 0..=passes {
-            let size = Size::new(w, h);
-            w = max(1, w / 2);
-            h = max(1, h / 2);
-
-            if self.textures.len() > i {
-                continue;
-            }
-
-            let texture: VulkanTexture = renderer
-                .create_buffer(Fourcc::Abgr8888, size)
-                .context("error creating texture")?;
-            self.textures.push(texture);
-        }
-
-        // Drop any no longer needed textures.
-        self.textures.drain(passes + 1..);
-
-        Ok(())
+        prepare_levels(
+            &mut self.textures,
+            &mut self.source_format,
+            source,
+            options,
+            VulkanTexture::is_unique_reference,
+            |format, size| {
+                create_intermediate(renderer, format, size).context("error creating blur texture")
+            },
+        )
     }
 
     pub fn render(
@@ -532,7 +509,7 @@ impl VulkanBlur {
 mod tests {
     use smithay::backend::egl::native::EGLSurfacelessDisplay;
     use smithay::backend::egl::{EGLContext, EGLDisplay};
-    use smithay::backend::renderer::{ExportMem as _, ImportMem as _};
+    use smithay::backend::renderer::{ExportMem as _, ImportMem as _, Offscreen as _};
     use smithay::utils::Rectangle;
 
     use super::*;
@@ -562,6 +539,7 @@ mod tests {
             program: BlurProgram::compile(renderer).unwrap(),
             renderer_context_id: renderer.context_id(),
             textures: Vec::new(),
+            source_format: None,
         }
     }
 
@@ -578,6 +556,64 @@ mod tests {
             .with_context(|gl| assert_eq!(unsafe { gl.GetError() }, ffi::NO_ERROR))
             .unwrap();
         result
+    }
+
+    #[test]
+    fn blur_format_switch_and_partial_fp16_failure() {
+        let Some(mut renderer) = renderer() else {
+            return;
+        };
+        let mut blur = blur(&mut renderer);
+        let size = Size::from((8, 8));
+        let options = BlurOptions {
+            passes: 2,
+            offset: 1.,
+        };
+        let Ok(hdr) = create_intermediate(&mut renderer, Fourcc::Abgr16161616f, size) else {
+            // Injecting a failure on the second allocation needs a working first one.
+            blur.program.destroy(&mut renderer).unwrap();
+            return;
+        };
+        let sdr = create_intermediate(&mut renderer, Fourcc::Abgr8888, size).unwrap();
+        let mut attempted = Vec::new();
+        blur.prepare_textures(
+            |format, size| {
+                attempted.push(format);
+                if attempted.len() == 2 {
+                    return Err(GlesError::FramebufferBindingError);
+                }
+                create_intermediate(&mut renderer, format, size)
+            },
+            &hdr,
+            options,
+        )
+        .unwrap();
+        assert_eq!(
+            attempted,
+            [
+                Fourcc::Abgr16161616f,
+                Fourcc::Abgr16161616f,
+                Fourcc::Abgr8888,
+                Fourcc::Abgr8888,
+                Fourcc::Abgr8888
+            ]
+        );
+        assert!(blur
+            .textures
+            .iter()
+            .all(|t| t.format() == Some(Fourcc::Abgr8888)));
+        blur.prepare_textures(|_, _| panic!("fallback should be cached"), &hdr, options)
+            .unwrap();
+        for input in [&sdr, &hdr, &sdr] {
+            blur.prepare_textures(
+                |format, size| create_intermediate(&mut renderer, format, size),
+                input,
+                options,
+            )
+            .unwrap();
+            assert!(blur.textures.iter().all(|t| t.format() == input.format()));
+        }
+        blur.program.destroy(&mut renderer).unwrap();
     }
 
     #[test]

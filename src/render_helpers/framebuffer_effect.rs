@@ -2,14 +2,15 @@ use std::cell::RefCell;
 
 use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
 use smithay::backend::renderer::gles::{
     ffi, GlesError, GlesFrame, GlesRenderer, GlesTexture, Uniform,
 };
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::vulkan::{VulkanRenderer, VulkanTexture};
-use smithay::backend::renderer::{Frame as _, FrameContext, Offscreen, Texture as _};
+use smithay::backend::renderer::{
+    ContextId, Frame as _, FrameContext, Renderer as _, Texture as _,
+};
 use smithay::gpu_span_location;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Size, Transform};
@@ -18,8 +19,11 @@ use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blend::FrameBlendState;
 use crate::render_helpers::blur::{Blur, BlurOptions, VulkanBlur};
-use crate::render_helpers::renderer::AsGlesFrame as _;
+use crate::render_helpers::renderer::{
+    create_intermediate, with_format_fallback, AsGlesFrame as _, FrameColor,
+};
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
+use crate::render_helpers::texture::with_texture_color;
 use crate::utils::region::TransformedRegion;
 
 #[derive(Debug)]
@@ -44,6 +48,8 @@ pub struct FramebufferEffectElement {
 
 #[derive(Debug)]
 struct Inner {
+    context: ContextId<GlesTexture>,
+    color: FrameColor,
     framebuffer: Option<GlesTexture>,
     blur: Option<Blur>,
     intermediate: Option<GlesTexture>,
@@ -168,13 +174,21 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             let output_rect = Rectangle::from_size(frame.output_size());
             let transform = frame.transformation();
 
+            let color = FrameColor::gles(frame);
             let mut guard = frame.renderer();
 
-            let inner = cache
-                .get_or_insert::<RefCell<Inner>, _>(|| RefCell::new(Inner::new(guard.as_mut())));
+            let inner = cache.get_or_insert::<RefCell<Inner>, _>(|| {
+                RefCell::new(Inner::new(guard.as_mut(), color))
+            });
             let mut inner = inner.borrow_mut();
             let inner = &mut *inner;
-
+            if inner.context != guard.as_mut().context_id() {
+                *inner = Inner::new(guard.as_mut(), color);
+            }
+            if inner.color != color {
+                inner.color = color;
+                inner.framebuffer = None;
+            }
             inner.intermediate = None;
 
             // We want clamp-to-edge behavior for out-of-bounds pixels. However, glBlitFramebuffer
@@ -229,7 +243,9 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             } else {
                 trace!("creating framebuffer texture sized {} × {}", size.w, size.h);
                 let renderer = guard.as_mut();
-                let texture = renderer.create_buffer(Fourcc::Abgr8888, size)?;
+                let texture = with_format_fallback(color.format(), |format| {
+                    create_intermediate(renderer, format, size)
+                })?;
                 inner.framebuffer.insert(texture)
             };
 
@@ -238,7 +254,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             if let Some((b, options)) = &mut blur {
                 let renderer = guard.as_mut();
                 if let Err(err) = b.prepare_textures(
-                    |fourcc, size| renderer.create_buffer(fourcc, size),
+                    |fourcc, size| create_intermediate(renderer, fourcc, size),
                     framebuffer,
                     *options,
                 ) {
@@ -325,6 +341,9 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
         let Some(texture) = &inner.intermediate else {
             return Ok(());
         };
+        if inner.context != frame.context_id() || inner.color != FrameColor::gles(frame) {
+            return Ok(());
+        }
 
         // Clamp the same way as in capture_framebuffer().
         let output_rect = Rectangle::from_size(frame.output_size());
@@ -393,18 +412,20 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
 
         let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);
 
-        frame.render_texture_from_to(
-            texture,
-            Rectangle::from_size(texture.size().to_f64()),
-            clamped_dst,
-            damage,
-            &[],
-            // The intermediate texture has the same transform as the frame.
-            frame.transformation().invert(),
-            1.,
-            program.as_ref(),
-            uniforms,
-        )
+        // Also bypass the default encode when the postprocess shader is unavailable.
+        with_texture_color::<GlesRenderer, _>(frame, None, |frame| {
+            frame.render_texture_from_to(
+                texture,
+                Rectangle::from_size(texture.size().to_f64()),
+                clamped_dst,
+                damage,
+                &[],
+                frame.transformation().invert(),
+                1.,
+                program.as_ref(),
+                uniforms,
+            )
+        })
     }
 }
 
@@ -421,14 +442,20 @@ impl FramebufferEffectElement {
         let output_rect = Rectangle::from_size(vk_frame.output_size());
         let transform = vk_frame.transformation();
 
+        let color = FrameColor::vulkan(vk_frame);
         let mut guard = vk_frame.renderer();
-
         let inner = cache.get_or_insert::<RefCell<VulkanInner>, _>(|| {
-            RefCell::new(VulkanInner::new(guard.as_mut()))
+            RefCell::new(VulkanInner::new(guard.as_mut(), color))
         });
         let mut inner = inner.borrow_mut();
         let inner = &mut *inner;
-
+        if inner.context != guard.as_mut().context_id() {
+            *inner = VulkanInner::new(guard.as_mut(), color);
+        }
+        if inner.color != color {
+            inner.color = color;
+            inner.framebuffer = None;
+        }
         inner.intermediate = None;
 
         // Clamp dst to the framebuffer bounds, mirroring the GLES implementation.
@@ -463,12 +490,9 @@ impl FramebufferEffectElement {
         } else {
             trace!("creating framebuffer texture sized {} × {}", size.w, size.h);
             let renderer = guard.as_mut();
-            let texture =
-                Offscreen::<smithay::backend::renderer::vulkan::VulkanTexture>::create_buffer(
-                    renderer,
-                    Fourcc::Abgr8888,
-                    size,
-                )?;
+            let texture = with_format_fallback(color.format(), |format| {
+                create_intermediate(renderer, format, size)
+            })?;
             inner.framebuffer.insert(texture)
         };
 
@@ -529,6 +553,9 @@ impl FramebufferEffectElement {
         let Some(texture) = &inner.intermediate else {
             return Ok(());
         };
+        if inner.context != vk_frame.context_id() || inner.color != FrameColor::vulkan(vk_frame) {
+            return Ok(());
+        }
 
         // Clamp the same way as in capture_framebuffer().
         let output_rect = Rectangle::from_size(vk_frame.output_size());
@@ -611,16 +638,17 @@ impl FramebufferEffectElement {
             None
         };
 
-        let res = vk_frame.render_texture_from_to(
-            texture,
-            Rectangle::from_size(texture.size().to_f64()),
-            clamped_dst,
-            damage,
-            &[],
-            // The intermediate texture has the same transform as the frame.
-            vk_frame.transformation().invert(),
-            1.,
-        );
+        let res = with_texture_color::<VulkanRenderer, _>(vk_frame, None, |frame| {
+            frame.render_texture_from_to(
+                texture,
+                Rectangle::from_size(texture.size().to_f64()),
+                clamped_dst,
+                damage,
+                &[],
+                frame.transformation().invert(),
+                1.,
+            )
+        });
 
         if let Some(saved) = saved {
             vk_frame.set_tex_program_override(saved);
@@ -719,8 +747,10 @@ impl<'render> RenderElement<TtyRenderer<'render>> for FramebufferEffectElement {
 }
 
 impl Inner {
-    fn new(renderer: &mut GlesRenderer) -> Self {
+    fn new(renderer: &mut GlesRenderer, color: FrameColor) -> Self {
         Inner {
+            context: renderer.context_id(),
+            color,
             framebuffer: None,
             blur: Blur::new(renderer),
             intermediate: None,
@@ -731,6 +761,8 @@ impl Inner {
 
 #[derive(Debug)]
 struct VulkanInner {
+    context: ContextId<VulkanTexture>,
+    color: FrameColor,
     framebuffer: Option<VulkanTexture>,
     blur: Option<VulkanBlur>,
     intermediate: Option<VulkanTexture>,
@@ -739,8 +771,10 @@ struct VulkanInner {
 }
 
 impl VulkanInner {
-    fn new(renderer: &mut VulkanRenderer) -> Self {
+    fn new(renderer: &mut VulkanRenderer, color: FrameColor) -> Self {
         VulkanInner {
+            context: renderer.context_id(),
+            color,
             framebuffer: None,
             blur: VulkanBlur::new(renderer),
             intermediate: None,
@@ -751,7 +785,8 @@ impl VulkanInner {
 
 #[cfg(test)]
 mod tests {
-    use smithay::backend::renderer::{Bind as _, ExportMem as _, Renderer as _};
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::{Bind as _, ExportMem as _, Offscreen as _};
 
     use super::*;
 
@@ -760,6 +795,7 @@ mod tests {
         let Some(mut renderer) = crate::tests::gpu::gles_renderer() else {
             return;
         };
+        let hdr_format = crate::render_helpers::renderer::supported_hdr_format(&mut renderer);
         let size = Size::from((8, 6));
         let mut texture: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, size).unwrap();
         let geometry = Rectangle::new((-2., 1.).into(), (9., 8.).into());
@@ -812,6 +848,22 @@ mod tests {
                                 &effect, &mut frame, src, dst, &cache,
                             )
                             .unwrap();
+                            {
+                                let inner = cache.get::<RefCell<Inner>>().unwrap().borrow();
+                                let format = if blend.is_some() {
+                                    hdr_format
+                                } else {
+                                    Fourcc::Abgr8888
+                                };
+                                assert_eq!(
+                                    inner.framebuffer.as_ref().unwrap().format(),
+                                    Some(format)
+                                );
+                                assert_eq!(
+                                    inner.intermediate.as_ref().unwrap().format(),
+                                    Some(format)
+                                );
+                            }
                             RenderElement::<GlesRenderer>::draw(
                                 &effect,
                                 &mut frame,
