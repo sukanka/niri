@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -9,17 +10,18 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::RenderElement;
-use smithay::backend::renderer::Bind;
+use smithay::backend::renderer::{Bind, ContextId, ErasedContextId, Renderer};
 use smithay::desktop::Window;
-use smithay::output::Output;
+use smithay::output::{Mode, Output, WeakOutput};
 use smithay::reexports::gbm::Modifier;
-use smithay::utils::{Physical, Point, Scale, Size};
+use smithay::utils::{Physical, Point, Scale, Size, Transform};
 use zbus::object_server::SignalEmitter;
 
 use crate::dbus::mutter_screen_cast::{self, CursorMode, ScreenCastToNiri, StreamTargetId};
 use crate::layout::tile::TileRenderElement;
 use crate::niri::{CastTarget, Niri, OutputRenderElements, PointerRenderElements, State};
 use crate::niri_render_elements;
+use crate::render_helpers::linear::HdrCapture;
 use crate::render_helpers::renderer::NiriCaptureRenderer;
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
@@ -34,6 +36,35 @@ use crate::layout::LayoutElementRenderElement;
 use crate::render_helpers::texture::UniversalTextureRenderElement;
 use crate::ui::minimized_strip::MinimizedStripRenderElement;
 use crate::ui::mru::WindowMruUiRenderElement;
+
+/// Valid only for the fixed monitor and renderer that passed the readback probe.
+#[derive(Debug)]
+struct HdrSource {
+    output: WeakOutput,
+    mode: Mode,
+    transform: Transform,
+    context: ErasedContextId,
+    blend: HdrCapture,
+}
+
+impl HdrSource {
+    fn refresh(&mut self, niri: &Niri, target: &CastTarget) -> bool {
+        let Some(output) = self.output.upgrade() else {
+            return false;
+        };
+        if !target.matches_output(&self.output)
+            || output.current_mode() != Some(self.mode)
+            || output.current_transform() != self.transform
+        {
+            return false;
+        }
+        let Some(blend) = niri.hdr_screencast_blend(&output) else {
+            return false;
+        };
+        self.blend = blend;
+        true
+    }
+}
 
 pub struct Screencasting {
     pub casts: Vec<Cast>,
@@ -86,6 +117,43 @@ impl Screencasting {
 }
 
 impl State {
+    fn prepare_hdr_source(
+        &mut self,
+        target: &CastTarget,
+        cursor: CursorMode,
+        device: &CastDevice,
+    ) -> Option<HdrSource> {
+        let CastTarget::Output { output, .. } = target else {
+            return None;
+        };
+        // Cursor metadata is an independent, untagged BGRA bitmap. The fallback
+        // primary renderer may also differ from the one probed for this output.
+        if cursor == CursorMode::Metadata
+            || device.gbm.as_ref().is_some_and(|gbm| gbm.render_on_primary)
+        {
+            return None;
+        }
+        let output = output.upgrade()?;
+        let blend = self.niri.hdr_screencast_blend(&output)?;
+        let mode = output.current_mode()?;
+        let transform = output.current_transform();
+        let size = transform.transform_size(mode.size);
+        let context = crate::with_output_renderer_any!(self.backend, Some(&output), |renderer| {
+            if let Err(err) = pw_utils::test_hdr_readback(renderer, size) {
+                debug!("HDR screencast readback unavailable, offering SDR: {err:#}");
+                return None;
+            }
+            ContextId::erased(&renderer.context_id())
+        })?;
+        Some(HdrSource {
+            output: output.downgrade(),
+            mode,
+            transform,
+            context,
+            blend,
+        })
+    }
+
     fn prepare_pw_cast(
         &mut self,
         target: &CastTarget,
@@ -238,6 +306,7 @@ impl State {
                 }
             } else {
                 cast.progress_device_change()
+                    .and_then(|()| cast.refresh_hdr(&self.niri))
             };
             if let Err(err) = res {
                 warn!("error changing screencast GPU: {err:?}");
@@ -407,6 +476,7 @@ impl State {
                     bbox.size,
                     scale,
                     reference_luminance,
+                    None,
                 ) {
                     cast.record_frame_time(get_monotonic_time());
                 }
@@ -500,7 +570,10 @@ impl State {
                 let Some(output) = output.upgrade() else {
                     return;
                 };
-                cast_params_for_output(&output)
+                let Some(params) = cast_params_for_output(&output) else {
+                    return;
+                };
+                params
             }
             CastTarget::Window { id } => {
                 let Some((size, refresh)) = self.niri.cast_params_for_window(*id) else {
@@ -540,6 +613,7 @@ impl State {
                 size,
                 refresh,
                 alpha,
+                None,
                 pending.cursor_mode,
                 pending.signal_ctx,
             );
@@ -582,7 +656,11 @@ impl State {
                             return;
                         };
 
-                        let (size, refresh) = cast_params_for_output(output);
+                        let Some((size, refresh)) = cast_params_for_output(output) else {
+                            warn!("error starting screencast: requested output has no active mode");
+                            self.niri.stop_cast(session_id);
+                            return;
+                        };
                         (CastTarget::output(output), size, refresh, false)
                     }
                     StreamTargetId::Window { id }
@@ -615,6 +693,7 @@ impl State {
                         return;
                     }
                 };
+                let hdr = self.prepare_hdr_source(&target, cursor_mode, &gbm);
                 let pw = self.niri.casting.pipewire.as_ref().unwrap();
 
                 let res = pw.start_cast(
@@ -625,6 +704,7 @@ impl State {
                     size,
                     refresh,
                     alpha,
+                    hdr,
                     cursor_mode,
                     signal_ctx,
                 );
@@ -708,6 +788,26 @@ impl Niri {
         }
     }
 
+    fn append_cast_output<R: NiriCaptureRenderer>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+        elements: &mut Vec<CastRenderElement<R>>,
+    ) where
+        UniversalTextureRenderElement: RenderElement<R>,
+        LayoutElementRenderElement<R>: RenderElement<R>,
+        WindowMruUiRenderElement<R>: RenderElement<R>,
+        MinimizedStripRenderElement<R>: RenderElement<R>,
+        TileRenderElement<R>: RenderElement<R>,
+    {
+        let ctx = RenderCtx {
+            renderer,
+            target: RenderTarget::Screencast,
+            xray: None,
+        };
+        self.render(ctx, output, false, &mut |elem| elements.push(elem.into()));
+    }
+
     pub fn render_for_screen_cast<R: NiriCaptureRenderer>(
         &mut self,
         renderer: &mut R,
@@ -727,15 +827,14 @@ impl Niri {
         let _span = tracy_client::span!("Niri::render_for_screen_cast");
 
         let weak = output.downgrade();
-        let size = output.current_mode().unwrap().size;
-        let transform = output.current_transform();
-        let size = transform.transform_size(size);
+        let Some(mode) = output.current_mode() else {
+            return;
+        };
+        let size = output.current_transform().transform_size(mode.size);
 
         let scale = Scale::from(output.current_scale().fractional_scale());
 
-        let mut elements = Vec::new();
-        let mut cursor_data = None;
-
+        let sdr_scene = OnceCell::new();
         let mut casts_to_stop = vec![];
 
         let mut casts = mem::take(&mut self.casting.casts);
@@ -751,12 +850,13 @@ impl Niri {
                 continue;
             }
 
-            match cast.ensure_size(size) {
+            match cast.refresh_hdr(self).and_then(|()| cast.ensure_size(size)) {
                 Ok(CastSizeChange::Ready) => (),
                 Ok(CastSizeChange::Pending) => continue,
                 Err(err) => {
-                    warn!("error updating stream size, stopping screencast: {err:?}");
+                    warn!("error updating stream format, stopping screencast: {err:?}");
                     casts_to_stop.push(cast.session_id);
+                    continue;
                 }
             }
 
@@ -764,7 +864,10 @@ impl Niri {
                 continue;
             }
 
-            if cursor_data.is_none() {
+            let reference_luminance = self.output_capture_reference_luminance(output);
+            // Keep the shared SDR scene independent of HDR snapshots and FP16 fallback.
+            let build_scene = |renderer: &mut R| {
+                let mut elements = Vec::new();
                 let mut pointer_pos = Point::default();
                 if self.pointer_visibility.is_visible() {
                     let output_geo = self.global_space.output_geometry(output).unwrap().to_f64();
@@ -782,30 +885,17 @@ impl Niri {
                 }
 
                 let main_start = elements.len();
-                let ctx = RenderCtx {
-                    renderer,
-                    target: RenderTarget::Screencast,
-                    xray: None,
-                };
-                self.render(ctx, output, false, &mut |elem| elements.push(elem.into()));
+                self.append_cast_output(renderer, output, &mut elements);
 
-                cursor_data = Some(CursorData::compute(
-                    &elements,
-                    main_start,
-                    pointer_pos,
-                    scale,
-                ));
-            }
-            let cursor_data = cursor_data.as_ref().unwrap();
-
-            let reference_luminance = self.output_capture_reference_luminance(output);
-            if cast.dequeue_buffer_and_render(
+                (elements, main_start, pointer_pos)
+            };
+            if cast.render_output(
                 renderer,
-                &elements,
-                cursor_data,
                 size,
                 scale,
                 reference_luminance,
+                &sdr_scene,
+                build_scene,
             ) {
                 cast.record_frame_time(target_presentation_time);
             }
@@ -902,6 +992,7 @@ impl Niri {
                 bbox.size,
                 scale,
                 reference_luminance,
+                None,
             ) {
                 cast.record_frame_time(target_presentation_time);
             }
@@ -994,12 +1085,145 @@ impl Niri {
     }
 }
 
-fn cast_params_for_output(output: &Output) -> (Size<i32, Physical>, u32) {
-    let mode = output.current_mode().unwrap();
-    let transform = output.current_transform();
-    let size = transform.transform_size(mode.size);
-    let refresh = mode.refresh as u32;
-    (size, refresh)
+fn cast_params_for_output(output: &Output) -> Option<(Size<i32, Physical>, u32)> {
+    let mode = output.current_mode()?;
+    let size = output.current_transform().transform_size(mode.size);
+    Some((size, mode.refresh as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use niri_config::{Config, Output as OutputConfig};
+    use smithay::wayland::color::management::ImageDescription;
+
+    use super::*;
+    use crate::backend::{OutputColorState, OutputHdrCaps};
+    use crate::tests::{gpu, Fixture};
+
+    #[test]
+    fn hdr_requires_enabled_capable_committed_output() {
+        let mut config = Config::default();
+        config.outputs.0.push(OutputConfig {
+            name: "headless-1".to_owned(),
+            hdr: Some(niri_config::output::Hdr {
+                linear_blending: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut f = Fixture::with_config(config);
+        f.add_output(1, (160, 120));
+        f.add_output(2, (160, 120));
+        let output = f.niri_output(1);
+        let other = f.niri_output(2);
+        let niri = f.niri();
+        let desc = niri.output_description_for_blend(&output, true);
+        OutputColorState::set_committed(&output, desc);
+        niri.config.borrow_mut().debug.hdr_screencast = true;
+        assert_eq!(niri.hdr_screencast_blend(&output), None);
+        for out in [&output, &other] {
+            out.user_data().insert_if_missing(|| OutputHdrCaps {
+                supported: true,
+                ..Default::default()
+            });
+        }
+        OutputColorState::set_committed(&other, desc);
+        assert_eq!(niri.hdr_screencast_blend(&other), None);
+        niri.config.borrow_mut().debug.hdr_screencast = false;
+        assert_eq!(niri.hdr_screencast_blend(&output), None);
+        niri.config.borrow_mut().debug.hdr_screencast = true;
+        assert_eq!(
+            niri.hdr_screencast_blend(&output),
+            Some(HdrCapture {
+                reference_luminance: 203.,
+                peak_luminance: 500.,
+                linear_blending: false,
+                target_primaries: None,
+            })
+        );
+        OutputColorState::set_committed(&output, ImageDescription::SRGB);
+        assert_eq!(niri.hdr_screencast_blend(&output), None);
+    }
+
+    #[test]
+    fn hdr_source_is_bound_to_the_original_monitor_and_mode() {
+        let mut config = Config::default();
+        config.debug.hdr_screencast = true;
+        config.outputs.0.push(OutputConfig {
+            name: "headless-1".to_owned(),
+            hdr: Some(Default::default()),
+            ..Default::default()
+        });
+        let mut f = Fixture::with_config(config);
+        if let Err(err) = f.niri_state().backend.headless().add_renderer() {
+            gpu::skip("the headless backend's renderer", &err);
+            return;
+        }
+        f.add_output(1, (160, 120));
+        f.add_output(2, (160, 120));
+        let output = f.niri_output(1);
+        let other = f.niri_output(2);
+        output.user_data().insert_if_missing(|| OutputHdrCaps {
+            supported: true,
+            ..Default::default()
+        });
+        let state = f.niri_state();
+        let target = CastTarget::output(&output);
+        let device = CastDevice {
+            node: None,
+            gbm: None,
+        };
+        assert!(state
+            .prepare_hdr_source(&target, CursorMode::Hidden, &device)
+            .is_none());
+        let mut desc = state.niri.output_description_for_blend(&output, true);
+        OutputColorState::set_committed(&output, desc);
+        assert!(state
+            .prepare_hdr_source(&target, CursorMode::Metadata, &device)
+            .is_none());
+        assert!(state
+            .prepare_hdr_source(&CastTarget::Window { id: 1 }, CursorMode::Hidden, &device)
+            .is_none());
+        let mut source = state
+            .prepare_hdr_source(&target, CursorMode::Embedded, &device)
+            .unwrap();
+        assert!(!source.refresh(&state.niri, &CastTarget::output(&other)));
+        assert!(!source.refresh(&state.niri, &CastTarget::Nothing));
+        desc.mastering_luminance = Some((0, 800));
+        OutputColorState::set_committed(&output, desc);
+        assert!(source.refresh(&state.niri, &target));
+        assert_eq!(source.blend.peak_luminance, 800.);
+        assert!(!source.blend.linear_blending);
+        let mut frame = OutputColorState::committed_frame(&output).unwrap();
+        frame.linear_blending = true;
+        frame.signal = Some(niri_config::output::HdrSignal::LowLatencyDolbyVision);
+        frame.description.mastering_primaries =
+            Some(crate::render_helpers::linear::tests::dv_target());
+        OutputColorState::set_committed_frame(&output, frame);
+        assert!(source.refresh(&state.niri, &target));
+        assert!(source.blend.linear_blending);
+        assert_eq!(
+            source.blend.target_primaries,
+            frame.description.mastering_primaries
+        );
+        frame.signal = Some(niri_config::output::HdrSignal::Hdr10);
+        OutputColorState::set_committed_frame(&output, frame);
+        assert!(source.refresh(&state.niri, &target));
+        assert_eq!(source.blend.target_primaries, None);
+        OutputColorState::set_committed(&output, ImageDescription::SRGB);
+        assert!(!source.refresh(&state.niri, &target));
+        OutputColorState::set_committed(&output, desc);
+        output.change_current_state(
+            Some(Mode {
+                refresh: 120_000,
+                ..source.mode
+            }),
+            None,
+            None,
+            None,
+        );
+        assert!(!source.refresh(&state.niri, &target));
+    }
 }
 
 niri_render_elements! {

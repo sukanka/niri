@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::min;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -41,6 +41,7 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{Element, RenderElement};
 use smithay::backend::renderer::sync::SyncPoint;
+use smithay::backend::renderer::ContextId;
 use smithay::output::{Output, OutputModeSource};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
@@ -53,16 +54,23 @@ use smithay::utils::{DeviceFd, Logical, Physical, Point, Scale, Size, Transform}
 use zbus::object_server::SignalEmitter;
 
 use crate::dbus::mutter_screen_cast::{self, CursorMode};
-use crate::niri::{CastTarget, State};
+use crate::niri::{CastTarget, Niri, State};
+use crate::render_helpers::blend::set_sdr_capture_blend;
+use crate::render_helpers::linear::OutputComposition;
 use crate::render_helpers::renderer::NiriCaptureRenderer;
 use crate::render_helpers::{clear_dmabuf, encompassing_geo, render_and_download};
-use crate::screencasting::CastRenderElement;
+use crate::screencasting::{CastRenderElement, HdrSource};
 use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
 
+mod format;
+use format::{CastFormat, HdrFormat};
 mod shm_mapping;
 use shm_mapping::ShmMapping;
 mod render;
+pub(super) use render::test_hdr_readback;
 use render::RenderCache;
+
+type OutputScene<R> = (Vec<CastRenderElement<R>>, usize, Point<f64, Logical>);
 
 // Give a 0.1 ms allowance for presentation time errors.
 const CAST_DELAY_ALLOWANCE: Duration = Duration::from_micros(100);
@@ -234,6 +242,7 @@ struct CastInner {
     is_active: bool,
     node_id: Option<u32>,
     state: CastState,
+    hdr: Option<HdrSource>,
     refresh: u32,
     min_time_between_frames: Duration,
     dmabufs: HashMap<i64, Dmabuf>,
@@ -264,12 +273,12 @@ enum CastState {
     },
     ConfirmationPending {
         size: Size<u32, Physical>,
-        alpha: bool,
+        format: CastFormat,
         dma_negotiation: Option<DmaNegotiation>,
     },
     Ready {
         size: Size<u32, Physical>,
-        alpha: bool,
+        format: CastFormat,
         dma_negotiation: Option<DmaNegotiation>,
         // Lazily-initialized to keep the initialization to a single place.
         damage_tracker: Option<OutputDamageTracker>,
@@ -441,13 +450,50 @@ fn make_video_params(
     }
 }
 
+fn parse_video_format(
+    pod: &Pod,
+    alpha: bool,
+    hdr: bool,
+) -> anyhow::Result<(VideoInfoRaw, CastFormat)> {
+    let media = parse_format(pod).context("invalid media format")?;
+    ensure!(
+        media == (MediaType::Video, MediaSubtype::Raw),
+        "expected raw video"
+    );
+    let selected = CastFormat::parse(pod, alpha, hdr)?;
+    let mut video = VideoInfoRaw::new();
+    video.parse(pod).context("invalid raw video format")?;
+    ensure!(
+        video.size().width != 0 && video.size().height != 0,
+        "missing video size"
+    );
+    Ok((video, selected))
+}
+
+fn stream_flags(offer_hdr: bool) -> StreamFlags {
+    let mut flags = StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS;
+    // PipeWire can attach a second consumer to an active port using its current
+    // format without negotiating that consumer's PQ support with us.
+    flags.set(StreamFlags::EXCLUSIVE, offer_hdr);
+    flags
+}
+
 fn make_initial_video_params(
     possible_modifiers: &FormatSet,
     size: Size<u32, Physical>,
     refresh: u32,
     alpha: bool,
+    hdr: bool,
 ) -> Vec<pod::Object> {
     let mut rv = Vec::new();
+
+    if hdr {
+        for format in HdrFormat::ALL {
+            let mut offer = make_video_params(format.spa(), &[], size, refresh);
+            HdrFormat::add_color(&mut offer.properties);
+            rv.push(offer);
+        }
+    }
 
     let mut push_alpha = |alpha| {
         let format = if alpha {
@@ -484,9 +530,9 @@ fn make_initial_video_params(
 }
 
 macro_rules! make_params {
-    ($params:ident, $formats:expr, $size:expr, $refresh:expr, $alpha:expr) => {
-        let $params = make_initial_video_params($formats, $size, $refresh, $alpha);
-        let mut bufs = [const { Vec::new() }; 4]; // Maximum possible params len.
+    ($params:ident, $formats:expr, $size:expr, $refresh:expr, $alpha:expr, $hdr:expr) => {
+        let $params = make_initial_video_params($formats, $size, $refresh, $alpha, $hdr);
+        let mut bufs = vec![Vec::new(); $params.len()];
         let mut $params: Vec<_> = $params
             .into_iter()
             .zip(&mut bufs)
@@ -545,7 +591,7 @@ impl PipeWire {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn start_cast(
+    pub(super) fn start_cast(
         &self,
         device: CastDevice,
         session_id: CastSessionId,
@@ -554,6 +600,7 @@ impl PipeWire {
         size: Size<i32, Physical>,
         refresh: u32,
         alpha: bool,
+        hdr: Option<HdrSource>,
         mut cursor_mode: CursorMode,
         signal_ctx: SignalEmitter<'static>,
     ) -> anyhow::Result<Cast> {
@@ -583,6 +630,7 @@ impl PipeWire {
         };
         let redraw_ = redraw.clone();
         let redraw_process = redraw.clone();
+        let redraw_format = redraw.clone();
         let redraw_remove = redraw.clone();
         let waiting_for_buffer = Rc::new(Cell::new(false));
         let changing_device = Rc::new(Cell::new(false));
@@ -607,11 +655,13 @@ impl PipeWire {
         let render_on_primary = device.gbm.as_ref().is_some_and(|gbm| gbm.render_on_primary);
         let allocator = Rc::new(RefCell::new(CastAllocator::from(device.gbm)));
 
+        let offer_hdr = hdr.is_some();
         // Like in good old wayland-rs times...
         let inner = Rc::new(RefCell::new(CastInner {
             is_active: false,
             node_id: None,
             state: CastState::ResizePending { pending_size },
+            hdr,
             refresh,
             min_time_between_frames: Duration::ZERO,
             dmabufs: HashMap::new(),
@@ -619,6 +669,38 @@ impl PipeWire {
             render_cache: RenderCache::default(),
             rendering_buffers: Vec::new(),
         }));
+
+        let reject_format = {
+            let inner = inner.clone();
+            let allocator = allocator.clone();
+            let stop_cast = stop_cast.clone();
+            let waiting_for_buffer = waiting_for_buffer.clone();
+            move |stream: &Stream| {
+                let mut inner = inner.borrow_mut();
+                inner.invalidate_format();
+                waiting_for_buffer.set(false);
+                // Only retry once. A late or incomplete HDR reply cannot authorize
+                // delivery of either PQ pixels or SDR pixels under a 10-bit format.
+                if inner.hdr.take().is_none() {
+                    return;
+                }
+                let size = inner.state.expected_format_size();
+                let refresh = inner.refresh;
+                drop(inner);
+                make_params!(
+                    params,
+                    &allocator.borrow().formats,
+                    size,
+                    refresh,
+                    alpha,
+                    false
+                );
+                if let Err(err) = stream.update_params(&mut params) {
+                    warn!("error requesting SDR formats: {err:?}");
+                    stop_cast();
+                }
+            }
+        };
 
         let listener = stream
             .add_local_listener_with_user_data(())
@@ -684,40 +766,42 @@ impl PipeWire {
                 let stop_cast = stop_cast.clone();
                 let allocator = allocator.clone();
                 let fallback_to_shm = fallback_to_shm.clone();
+                let reject_format = reject_format.clone();
                 move |stream, (), id, pod| {
                     let id = ParamType::from_raw(id);
                     trace!(%stream_id, ?id, "param_changed");
-                    let mut inner = inner.borrow_mut();
-                    let inner = &mut *inner;
-
                     if id != ParamType::Format {
                         return;
                     }
 
                     let _span = debug_span!("param_changed", %stream_id).entered();
 
-                    let Some(pod) = pod else { return };
-
-                    let (m_type, m_subtype) = match parse_format(pod) {
-                        Ok(x) => x,
+                    let Some(pod) = pod else {
+                        inner.borrow_mut().invalidate_format();
+                        return;
+                    };
+                    let allow_hdr = inner.borrow().hdr.is_some();
+                    let (format, selected) = match parse_video_format(pod, alpha, allow_hdr) {
+                        Ok(value) => value,
                         Err(err) => {
-                            warn!("error parsing format: {err:?}");
+                            warn!("incompatible screencast format: {err:#}");
+                            reject_format(stream);
                             return;
                         }
                     };
-
-                    if m_type != MediaType::Video || m_subtype != MediaSubtype::Raw {
-                        return;
-                    }
-
-                    let mut format = VideoInfoRaw::new();
-                    format.parse(pod).unwrap();
                     debug!("got format = {format:?}");
 
                     let format_size = Size::from((format.size().width, format.size().height));
 
+                    let mut guard = inner.borrow_mut();
+                    let inner = &mut *guard;
                     let state = &mut inner.state;
                     if format_size != state.expected_format_size() {
+                        if allow_hdr {
+                            drop(guard);
+                            reject_format(stream);
+                            return;
+                        }
                         if !matches!(&*state, CastState::ResizePending { .. }) {
                             warn!("wrong size, but we're not resizing");
                             stop_cast();
@@ -728,16 +812,13 @@ impl PipeWire {
                         return;
                     }
 
-                    let format_has_alpha = format.format() == VideoFormat::BGRA;
-                    let fourcc = if format_has_alpha {
-                        Fourcc::Argb8888
-                    } else {
-                        Fourcc::Xrgb8888
-                    };
+                    let fourcc = selected.fourcc();
 
                     let max_frame_rate = format.max_framerate();
                     let min_frame_time = Duration::from_micros(
-                        1_000_000 * u64::from(max_frame_rate.denom) / u64::from(max_frame_rate.num),
+                        (1_000_000 * u64::from(max_frame_rate.denom))
+                            .checked_div(u64::from(max_frame_rate.num))
+                            .unwrap_or(0),
                     );
                     inner.min_time_between_frames = min_frame_time;
 
@@ -771,6 +852,11 @@ impl PipeWire {
                         return;
                     }
 
+                    let withdraw_hdr =
+                        !matches!(selected, CastFormat::Hdr(_)) && inner.hdr.take().is_some();
+                    if withdraw_hdr {
+                        inner.render_cache = RenderCache::default();
+                    }
                     match prop_modifier {
                         Some(prop_modifier)
                             if prop_modifier.flags().contains(PodPropFlags::DONT_FIXATE) =>
@@ -815,7 +901,7 @@ impl PipeWire {
 
                             *state = CastState::ConfirmationPending {
                                 size: format_size,
-                                alpha: format_has_alpha,
+                                format: selected,
                                 dma_negotiation: Some(DmaNegotiation {
                                     modifier,
                                     plane_count: plane_count as i32,
@@ -836,7 +922,8 @@ impl PipeWire {
                                 &formats,
                                 format_size,
                                 inner.refresh,
-                                format_has_alpha
+                                selected == CastFormat::Bgra,
+                                false
                             );
                             params.insert(0, pod);
 
@@ -851,24 +938,23 @@ impl PipeWire {
                     }
 
                     let o1 = if prop_modifier.is_some() {
-                        // Verify that alpha and modifier didn't change.
+                        // Verify that the pixel format and modifier didn't change.
                         let plane_count = match &*state {
                             CastState::ConfirmationPending {
                                 size,
-                                alpha,
+                                format: previous,
                                 dma_negotiation: Some(dma_negotiation),
                             }
                             | CastState::Ready {
                                 size,
-                                alpha,
+                                format: previous,
                                 dma_negotiation: Some(dma_negotiation),
                                 ..
-                            } if *alpha == format_has_alpha
+                            } if *previous == selected
                                 && dma_negotiation.modifier
                                     == Modifier::from(format.modifier()) =>
                             {
                                 let size = *size;
-                                let alpha = *alpha;
                                 let dma_negotiation = *dma_negotiation;
 
                                 let (damage_tracker, cursor_damage_tracker) =
@@ -887,7 +973,7 @@ impl PipeWire {
 
                                 *state = CastState::Ready {
                                     size,
-                                    alpha,
+                                    format: selected,
                                     dma_negotiation: Some(dma_negotiation),
                                     damage_tracker,
                                     cursor_damage_tracker,
@@ -927,7 +1013,7 @@ impl PipeWire {
 
                                 *state = CastState::Ready {
                                     size: format_size,
-                                    alpha: format_has_alpha,
+                                    format: selected,
                                     dma_negotiation: Some(DmaNegotiation {
                                         modifier,
                                         plane_count: plane_count as i32,
@@ -970,9 +1056,19 @@ impl PipeWire {
                     } else {
                         debug!("negotiated inefficient shm stream, moving to ready state");
 
+                        let layout = match ShmLayout::new(format_size) {
+                            Ok(layout) => layout,
+                            Err(err) => {
+                                warn!("invalid SHM frame layout: {err:#}");
+                                drop(guard);
+                                reject_format(stream);
+                                return;
+                            }
+                        };
+                        inner.render_cache = RenderCache::default();
                         *state = CastState::Ready {
                             size: format_size,
-                            alpha: format_has_alpha,
+                            format: selected,
                             dma_negotiation: None,
                             damage_tracker: None,
                             cursor_damage_tracker: None,
@@ -996,6 +1092,11 @@ impl PipeWire {
                                 SPA_PARAM_BUFFERS_blocks,
                                 pod::Value::Int(SHM_BLOCKS as i32),
                             ),
+                            Property::new(
+                                SPA_PARAM_BUFFERS_size,
+                                pod::Value::Int(layout.size as i32)
+                            ),
+                            Property::new(SPA_PARAM_BUFFERS_stride, pod::Value::Int(layout.stride)),
                             Property::new(
                                 SPA_PARAM_BUFFERS_dataType,
                                 pod::Value::Choice(ChoiceValue::Int(Choice(
@@ -1044,9 +1145,24 @@ impl PipeWire {
                         params.push(make_pod(&mut b_cursor, o_cursor));
                     }
 
-                    if let Err(err) = stream.update_params(&mut params) {
+                    let refresh = inner.refresh;
+                    let reuse_shm = prop_modifier.is_none() && !inner.shmbufs.is_empty();
+                    drop(guard);
+                    let res = if withdraw_hdr {
+                        // Keep EnumFormat in sync with what we will accept on relink.
+                        make_params!(sdr, formats, format_size, refresh, alpha, false);
+                        sdr.extend(params);
+                        stream.update_params(&mut sdr)
+                    } else {
+                        stream.update_params(&mut params)
+                    };
+                    if let Err(err) = res {
                         warn!("error updating stream params: {err:?}");
                         stop_cast();
+                    } else if reuse_shm && stream.state() == StreamState::Streaming {
+                        // PQ and SDR have the same packed frame size. PipeWire may
+                        // keep the slots and never send another add_buffer event.
+                        redraw_format();
                     }
                 }
             })
@@ -1059,11 +1175,12 @@ impl PipeWire {
                     let _span = debug_span!("add_buffer", %stream_id).entered();
 
                     let allocator = allocator.borrow();
-                    match unsafe {
+                    let result = unsafe {
                         inner
                             .borrow_mut()
                             .on_add_buffer(allocator.gbm.as_ref(), buffer)
-                    } {
+                    };
+                    match result {
                         Ok(redraw) => {
                             // During size re-negotiation, the stream sometimes just keeps
                             // running, in which case we may need to force a redraw once we got
@@ -1074,7 +1191,9 @@ impl PipeWire {
                         }
                         Err(err) => {
                             warn!("error adding pw buffer: {err:?}");
-                            if allocator.gbm.is_some() {
+                            if inner.borrow().hdr.is_some() {
+                                reject_format(stream);
+                            } else if allocator.gbm.is_some() {
                                 fallback_to_shm(true);
                             } else {
                                 stop_cast();
@@ -1110,13 +1229,14 @@ impl PipeWire {
             &allocator.borrow().formats,
             pending_size,
             refresh,
-            alpha
+            alpha,
+            offer_hdr
         );
         stream
             .connect(
                 Direction::Output,
                 None,
-                StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS,
+                stream_flags(offer_hdr),
                 &mut params,
             )
             .context("error connecting stream")?;
@@ -1267,7 +1387,7 @@ impl Cast {
                 *self.allocator.borrow_mut() = CastAllocator::default();
                 self.device_change = Some(DeviceChange::WaitingForShm(change.into_device()));
                 self.start_device_change_watchdog();
-                return self.renegotiate_device(true);
+                return self.renegotiate_sdr(true);
             }
             DeviceChangeStep::Install => (),
         }
@@ -1276,7 +1396,7 @@ impl Cast {
         self.changing_device.set(false);
         self.render_on_primary = device.gbm.as_ref().is_some_and(|gbm| gbm.render_on_primary);
         *self.allocator.borrow_mut() = CastAllocator::from(device.gbm);
-        self.renegotiate_device(false)
+        self.renegotiate_sdr(false)
     }
 
     fn start_device_change_watchdog(&mut self) {
@@ -1313,11 +1433,45 @@ impl Cast {
         }
     }
 
-    fn renegotiate_device(&mut self, retire_dma: bool) -> anyhow::Result<()> {
+    pub(super) fn refresh_hdr(&self, niri: &Niri) -> anyhow::Result<()> {
+        let mut inner = self.inner.borrow_mut();
+        let Some(source) = &mut inner.hdr else {
+            return Ok(());
+        };
+        if !self.dynamic_target && source.refresh(niri, &self.target) {
+            return Ok(());
+        }
+        if let Some((size, refresh)) = source
+            .output
+            .upgrade()
+            .as_ref()
+            .and_then(super::cast_params_for_output)
+        {
+            inner.refresh = refresh;
+            inner.state = CastState::ResizePending {
+                pending_size: (size.w as u32, size.h as u32).into(),
+            };
+        }
+        drop(inner);
+        self.renegotiate_sdr(true)
+    }
+
+    fn fallback_to_sdr(&self) {
+        if let Err(err) = self.renegotiate_sdr(true) {
+            warn!("error falling back to SDR: {err:#}");
+            let _ = self.to_niri.send(PwToNiri::StopCast {
+                session_id: self.session_id,
+            });
+        }
+    }
+
+    fn renegotiate_sdr(&self, require_confirmation: bool) -> anyhow::Result<()> {
         let mut inner = self.inner.borrow_mut();
         let size = inner.state.expected_format_size();
-        if retire_dma {
-            inner.state = CastState::ResizePending { pending_size: size };
+        // HDR is probed only when a fixed monitor stream starts. Never carry
+        // approval over to another mode, device or format negotiation.
+        if inner.hdr.take().is_some() || require_confirmation {
+            inner.invalidate_format();
         } else {
             // The consumer may keep the same SHM format after receiving the new DMA offer.
             // Keep it usable even if PipeWire does not emit another format-changed event.
@@ -1331,11 +1485,12 @@ impl Cast {
             &self.allocator.borrow().formats,
             size,
             refresh,
-            self.offer_alpha
+            self.offer_alpha,
+            false
         );
         self.stream
             .update_params(&mut params)
-            .context("error renegotiating screencast GPU")
+            .context("error renegotiating SDR screencast")
     }
 
     pub fn node_id(&self) -> Option<u32> {
@@ -1367,16 +1522,8 @@ impl Cast {
             pending_size: new_size,
         };
 
-        make_params!(
-            params,
-            &self.allocator.borrow().formats,
-            new_size,
-            inner.refresh,
-            self.offer_alpha
-        );
-        self.stream
-            .update_params(&mut params)
-            .context("error updating stream params")?;
+        drop(inner);
+        self.renegotiate_sdr(true)?;
 
         Ok(CastSizeChange::Pending)
     }
@@ -1395,19 +1542,8 @@ impl Cast {
             return Ok(());
         }
 
-        let size = inner.state.expected_format_size();
-        make_params!(
-            params,
-            &self.allocator.borrow().formats,
-            size,
-            refresh,
-            self.offer_alpha
-        );
-        self.stream
-            .update_params(&mut params)
-            .context("error updating stream params")?;
-
-        Ok(())
+        drop(inner);
+        self.renegotiate_sdr(false)
     }
 
     pub fn record_frame_time(&mut self, recorded: Duration) {
@@ -1653,8 +1789,77 @@ impl Cast {
         }
     }
 
+    pub(super) fn render_output<R: NiriCaptureRenderer>(
+        &mut self,
+        renderer: &mut R,
+        size: Size<i32, Physical>,
+        scale: Scale<f64>,
+        reference_luminance: f64,
+        sdr_scene: &OnceCell<OutputScene<R>>,
+        build_scene: impl Fn(&mut R) -> OutputScene<R>,
+    ) -> bool
+    where
+        CastRenderElement<R>: RenderElement<R>,
+    {
+        let mut inner = self.inner.borrow_mut();
+        let CastState::Ready {
+            format,
+            dma_negotiation,
+            ..
+        } = inner.state
+        else {
+            return false;
+        };
+        let CastFormat::Hdr(_) = format else {
+            drop(inner);
+            set_sdr_capture_blend(renderer, reference_luminance);
+            let (elements, count, pos) = sdr_scene.get_or_init(|| build_scene(renderer));
+            let cursor = CursorData::compute(elements, *count, *pos, scale);
+            return self.dequeue_buffer_and_render(
+                renderer,
+                elements,
+                &cursor,
+                size,
+                scale,
+                reference_luminance,
+                None,
+            );
+        };
+        let Some(source) = inner.hdr.as_ref().filter(|source| {
+            dma_negotiation.is_none()
+                && self.cursor_mode != CursorMode::Metadata
+                && source.context == ContextId::erased(&renderer.context_id())
+                && self.target.matches_output(&source.output)
+                && source.blend.reference_luminance == reference_luminance
+        }) else {
+            drop(inner);
+            self.fallback_to_sdr();
+            return false;
+        };
+        let hdr = source.blend;
+        let mut composition = inner.render_cache.take_composition::<R>();
+        drop(inner);
+        let result = composition.capture(renderer, size, hdr, |renderer, composition| {
+            let (elements, count, pos) = build_scene(renderer);
+            let cursor = CursorData::compute(&elements, count, pos, scale);
+            self.dequeue_buffer_and_render(
+                renderer,
+                &elements,
+                &cursor,
+                size,
+                scale,
+                reference_luminance,
+                Some(composition),
+            )
+        });
+        set_sdr_capture_blend(renderer, reference_luminance);
+        let mut inner = self.inner.borrow_mut();
+        inner.render_cache.restore_composition::<R>(composition);
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn dequeue_buffer_and_render<R: NiriCaptureRenderer>(
+    pub(super) fn dequeue_buffer_and_render<R: NiriCaptureRenderer>(
         &mut self,
         renderer: &mut R,
         mut elements: &[CastRenderElement<R>],
@@ -1662,17 +1867,38 @@ impl Cast {
         size: Size<i32, Physical>,
         scale: Scale<f64>,
         reference_luminance: f64,
+        mut composition: Option<&mut OutputComposition<R::Offscreen, R::NiriTextureId>>,
     ) -> bool
     where
-        R::Error: Send + Sync + 'static,
         CastRenderElement<R>: RenderElement<R>,
     {
         let mut inner = self.inner.borrow_mut();
-
+        let CastState::Ready {
+            format,
+            dma_negotiation,
+            size: negotiated_size,
+            ..
+        } = inner.state
+        else {
+            return false;
+        };
+        if (size.w as u32, size.h as u32) != (negotiated_size.w, negotiated_size.h) {
+            return false;
+        }
+        let hdr = match (format, composition.as_ref()) {
+            (CastFormat::Hdr(layout), Some(composition)) => {
+                let Some(source) = &inner.hdr else {
+                    return false;
+                };
+                Some((layout, composition.effective_hdr(source.blend)))
+            }
+            (CastFormat::Hdr(_), None) | (_, Some(_)) => return false,
+            _ => None,
+        };
         let parameters_changed =
             inner
                 .render_cache
-                .prepare(renderer, size, scale, reference_luminance);
+                .prepare(renderer, size, scale, reference_luminance, hdr);
 
         let CastState::Ready {
             damage_tracker,
@@ -1743,11 +1969,19 @@ impl Cast {
         let buffer = pw_buffer.as_ptr();
 
         let mut inner = self.inner.borrow_mut();
+        // A format callback can invalidate the cache while the borrow is released.
+        // Even an identically sized SHM slot may now have a different packing.
+        let dma = dma_negotiation.is_some();
+        let still_ready = matches!(&inner.state,
+            CastState::Ready { size, format: current, dma_negotiation, .. }
+                if *size == negotiated_size && *current == format && dma_negotiation.is_some() == dma
+        );
+        if !still_ready || !inner.render_cache.is_prepared_for(format) {
+            drop(inner);
+            unsafe { return_unused_buffer(&self.stream, pw_buffer) };
+            return false;
+        }
         let inner_ = &mut *inner;
-        let CastState::Ready { alpha, .. } = &mut inner_.state else {
-            unreachable!()
-        };
-        let alpha = *alpha;
 
         unsafe {
             let spa_buffer = (*buffer).buffer;
@@ -1760,29 +1994,35 @@ impl Cast {
             let fd = (*(*spa_buffer).datas).fd;
 
             let res = match (*(*spa_buffer).datas).type_ {
-                x if x == DataType::DmaBuf.as_raw() => {
-                    let dmabuf = inner_.dmabufs[&fd].clone();
-                    inner_
-                        .render_cache
-                        .render_dmabuf(renderer, fd, dmabuf, elements)
-                        .map(|x| (x, SharingBuf::Dma))
-                }
-                x if x == DataType::MemFd.as_raw() => {
-                    let shmbuf = &inner_.shmbufs[&fd];
-
-                    let fourcc = if alpha {
-                        Fourcc::Argb8888
-                    } else {
-                        Fourcc::Xrgb8888
-                    };
-
-                    inner_
-                        .render_cache
-                        .render_shm(renderer, fd, shmbuf, fourcc, elements)
-                        .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
-                }
+                x if dma && x == DataType::DmaBuf.as_raw() => inner_
+                    .dmabufs
+                    .get(&fd)
+                    .context("unknown DMA buffer")
+                    .and_then(|dmabuf| {
+                        inner_
+                            .render_cache
+                            .render_dmabuf(renderer, fd, dmabuf.clone(), elements)
+                            .map(|x| (x, SharingBuf::Dma))
+                    }),
+                x if !dma && x == DataType::MemFd.as_raw() => inner_
+                    .shmbufs
+                    .get(&fd)
+                    .context("unknown SHM buffer")
+                    .and_then(|shmbuf| {
+                        inner_
+                            .render_cache
+                            .render_shm(
+                                renderer,
+                                fd,
+                                shmbuf,
+                                format.fourcc(),
+                                elements,
+                                composition.as_deref_mut(),
+                            )
+                            .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
+                    }),
                 _ => Err(anyhow::anyhow!(
-                    "unknown data type in dequeue_buffer_and_render"
+                    "buffer does not match negotiated transport"
                 )),
             };
 
@@ -1814,7 +2054,16 @@ impl Cast {
                 }
                 Err(err) => {
                     warn!("error rendering to buffer: {err:?}");
-                    if (*(*spa_buffer).datas).type_ == DataType::DmaBuf.as_raw() {
+                    if let Some((_, blend)) = hdr {
+                        return_unused_buffer(&self.stream, pw_buffer);
+                        if blend.linear_blending && composition.is_some_and(|c| !c.linear()) {
+                            // The capture helper will rebuild the scene in PQ.
+                            return false;
+                        }
+                        self.fallback_to_sdr();
+                        return false;
+                    }
+                    if dma {
                         let _ = self.to_niri.send(PwToNiri::FallbackToShm {
                             stream_id: self.stream_id,
                             retry_dma: true,
@@ -1911,6 +2160,13 @@ impl Drop for Cast {
 }
 
 impl CastInner {
+    fn invalidate_format(&mut self) {
+        self.state = CastState::ResizePending {
+            pending_size: self.state.expected_format_size(),
+        };
+        self.render_cache = RenderCache::default();
+    }
+
     fn reset_damage(&mut self) {
         self.state.reset_damage();
         self.render_cache = RenderCache::default();
@@ -1923,7 +2179,7 @@ impl CastInner {
     ) -> anyhow::Result<bool> {
         let CastState::Ready {
             size,
-            alpha,
+            format,
             dma_negotiation,
             ..
         } = self.state
@@ -1936,7 +2192,7 @@ impl CastInner {
             Some(DmaNegotiation { modifier, .. }) => {
                 trace!(
                     "pw stream: add_buffer (dma), size={size:?}, \
-                     alpha={alpha}, modifier={modifier:?}"
+                     format={format:?}, modifier={modifier:?}"
                 );
 
                 let Some(gbm) = gbm else {
@@ -1947,12 +2203,8 @@ impl CastInner {
                 unsafe {
                     let spa_buffer = (*buffer).buffer;
 
-                    let fourcc = if alpha {
-                        Fourcc::Argb8888
-                    } else {
-                        Fourcc::Xrgb8888
-                    };
-
+                    ensure!(!matches!(format, CastFormat::Hdr(_)), "HDR requires SHM");
+                    let fourcc = format.fourcc();
                     let dmabuf = allocate_dmabuf(gbm, size, fourcc, modifier)
                         .context("error allocating dmabuf")?;
 
@@ -1997,16 +2249,20 @@ impl CastInner {
                 Ok(first)
             }
             None => {
-                trace!("pw stream: add_buffer (shm), size={size:?}, alpha={alpha}");
+                trace!("pw stream: add_buffer (shm), size={size:?}, format={format:?}");
                 unsafe {
                     let spa_buffer = (*buffer).buffer;
 
-                    let shmbuf = allocate_shmbuf(size).context("error allocating shmbuf")?;
-
-                    assert_eq!((*spa_buffer).n_datas as usize, SHM_BLOCKS);
-
+                    ensure!(
+                        (*spa_buffer).n_datas as usize == SHM_BLOCKS,
+                        "expected a packed SHM frame"
+                    );
                     let spa_data = (*spa_buffer).datas;
-                    assert!((*spa_data).type_ & (1 << DataType::MemFd.as_raw()) > 0);
+                    ensure!(
+                        (*spa_data).type_ & (1 << DataType::MemFd.as_raw()) > 0,
+                        "buffer does not support MemFd"
+                    );
+                    let shmbuf = allocate_shmbuf(size).context("error allocating shmbuf")?;
 
                     (*spa_data).type_ = DataType::MemFd.as_raw();
                     (*spa_data).maxsize = shmbuf.layout.size;
@@ -2036,18 +2292,19 @@ impl CastInner {
 
         unsafe {
             let spa_buffer = (*buffer).buffer;
+            if (*spa_buffer).n_datas == 0 {
+                return;
+            }
             let spa_data = (*spa_buffer).datas;
 
             if (*spa_data).type_ == DataType::DmaBuf.as_raw() {
                 trace!("pw stream: remove_buffer (dma)");
-                assert!((*spa_buffer).n_datas > 0);
 
                 let fd = (*spa_data).fd;
                 self.render_cache.remove_buffer(fd);
                 self.dmabufs.remove(&fd);
             } else if (*spa_data).type_ == DataType::MemFd.as_raw() {
                 trace!("pw stream: remove_buffer (shm)");
-                assert_eq!((*spa_buffer).n_datas, SHM_BLOCKS as u32);
 
                 let fd = (*spa_data).fd;
                 self.render_cache.remove_buffer(fd);
@@ -2237,6 +2494,7 @@ struct ShmLayout {
 
 impl ShmLayout {
     fn new(size: Size<u32, Physical>) -> anyhow::Result<Self> {
+        ensure!(size.w > 0 && size.h > 0, "empty SHM frame");
         let stride = size
             .w
             .checked_mul(SHM_BYTES_PER_PIXEL as u32)
@@ -2244,6 +2502,8 @@ impl ShmLayout {
         let buffer_size = stride
             .checked_mul(size.h)
             .context("SHM buffer size overflows u32")?;
+        // SPA_PARAM_BUFFERS_size is a signed Int, even though maxsize and chunk.size are u32.
+        ensure!(buffer_size <= i32::MAX as u32, "SHM size exceeds SPA Int");
 
         Ok(Self {
             stride: stride.try_into().context("SHM stride exceeds i32")?,
@@ -2318,6 +2578,8 @@ unsafe fn mark_buffer_as_good(pw_buffer: NonNull<pw_buffer>, sequence: &mut u64,
             (*chunk).flags = SPA_CHUNK_FLAG_NONE as i32;
         }
         SharingBuf::Shm(layout) => {
+            (*chunk).offset = 0;
+            (*chunk).stride = layout.stride;
             (*chunk).size = layout.size;
             (*chunk).flags = SPA_CHUNK_FLAG_NONE as i32;
         }
@@ -2499,7 +2761,7 @@ mod tests {
     fn ready_state(dma: bool) -> CastState {
         CastState::Ready {
             size: Size::from((3840, 2160)),
-            alpha: true,
+            format: CastFormat::Bgra,
             dma_negotiation: dma.then_some(DmaNegotiation {
                 modifier: Modifier::Invalid,
                 plane_count: 1,
@@ -2741,12 +3003,55 @@ mod tests {
     }
 
     #[test]
+    fn only_hdr_offers_require_an_exclusive_link() {
+        assert!(stream_flags(true).contains(StreamFlags::EXCLUSIVE));
+        assert!(!stream_flags(false).contains(StreamFlags::EXCLUSIVE));
+    }
+
+    #[test]
+    fn hdr_offers_keep_sdr_dma_and_shm_after_all_10_bit_formats() {
+        let formats = [smithay::backend::allocator::Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Linear,
+        }]
+        .into_iter()
+        .collect();
+        make_params!(offers, &formats, (640, 480).into(), 60_000, false, true);
+        assert_eq!(offers.len(), HdrFormat::ALL.len() + 2);
+        let shm = offers.pop().unwrap();
+        let dma = offers.pop().unwrap();
+        for (pod, has_modifier) in [(dma, true), (shm, false)] {
+            let (_, format) = parse_video_format(pod, false, true).unwrap();
+            assert_eq!(format, CastFormat::Bgrx);
+            let object = pod.as_object().unwrap();
+            assert_eq!(
+                object
+                    .find_prop(spa::utils::Id(SPA_FORMAT_VIDEO_modifier))
+                    .is_some(),
+                has_modifier
+            );
+            assert!(object
+                .find_prop(spa::utils::Id(SPA_FORMAT_VIDEO_transferFunction))
+                .is_none());
+        }
+        for (pod, format) in offers.into_iter().zip(HdrFormat::ALL) {
+            assert_eq!(
+                parse_video_format(pod, false, true).unwrap().1,
+                CastFormat::Hdr(format)
+            );
+        }
+    }
+
+    #[test]
     fn shm_layout_uses_spa_representable_dimensions() {
         let layout = ShmLayout::new(Size::from((3840, 2160))).unwrap();
         assert_eq!(layout.stride, 15360);
         assert_eq!(layout.size, 33_177_600);
 
+        assert!(ShmLayout::new(Size::from((0, 1080))).is_err());
+        assert!(ShmLayout::new(Size::from((1920, 0))).is_err());
         assert!(ShmLayout::new(Size::from((536_870_912, 1))).is_err());
         assert!(ShmLayout::new(Size::from((500_000_000, 3))).is_err());
+        assert!(ShmLayout::new(Size::from((32_768, 16_384))).is_err());
     }
 }

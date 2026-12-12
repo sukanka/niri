@@ -26,6 +26,7 @@ debug {
     ignore-drm-device "/dev/dri/renderD130"
     force-pipewire-invalid-modifier
     disable-pipewire-dmabuf
+    hdr-screencast
     dbus-interfaces-in-non-session-instances
     wait-for-frame-completion-before-queueing
     emulate-zero-presentation-time
@@ -39,6 +40,7 @@ debug {
     deactivate-unfocused-windows
     disable-10bit-output
     force-tearing
+    vulkan-renderer
 }
 
 binds {
@@ -66,7 +68,8 @@ debug {
 Enable direct scanout into overlay planes.
 May cause frame drops during some animations on some hardware (which is why it is not the default).
 
-Direct scanout into the primary plane is always enabled.
+Niri allows direct scanout to the primary plane by default.
+[Linear HDR blending](./Configuration:-Outputs.md#linear-blending) and [LLDV](./Configuration:-Outputs.md#low-latency-dolby-vision) disable direct scanout to both primary and overlay planes.
 
 ```kdl
 debug {
@@ -89,16 +92,15 @@ debug {
 
 ### `disable-cursor-plane-on-hdr`
 
-Composite the cursor on the primary plane instead of using the cursor plane on outputs composited in an HDR blend space.
+Composite the cursor with the rest of the frame on HDR outputs.
+Linear blending and LLDV already do this.
 
-By default niri uses the cursor plane on HDR outputs too.
-The plane bypasses the renderer, so its contents get a LUT-accelerated CPU sRGB-to-PQ encode on every cursor image change, and cursors whose content isn't plain SDR still fall back to compositing.
-Keeping the cursor on its plane also keeps direct scanout of fullscreen content working while the cursor is visible: a composited cursor is an extra element on top of the fullscreen surface, which forces the whole frame through the renderer.
+By default, niri can use the cursor plane for SDR cursors on HDR10 outputs.
+This allows fullscreen content to scan out directly while the pointer is visible.
+Niri converts each new cursor image from sRGB to PQ on the CPU. Other cursor content falls back to composition.
+Try this flag if rapidly animating cursors cause stutter.
 
-The encode still runs on the main thread once per cursor image change.
-No performance issues were observed on AMD even with frequently-changing cursors, but AMD also has a smaller cursor plane size limit; on Nvidia, whose cursor planes can be larger, it may be worth setting this flag if you notice stutter with rapidly animating cursors.
-
-Overridden by `disable-cursor-plane`, which disables the cursor plane everywhere.
+Use `disable-cursor-plane` to disable the cursor plane everywhere.
 
 ```kdl
 debug {
@@ -108,11 +110,13 @@ debug {
 
 ### `scanout-post-blend-encode`
 
-On HDR outputs, let a fullscreen surface go direct scanout even when the display's plane color pipelines can't apply the final PQ encode, by moving that encode behind blending onto the CRTC gamma LUT.
+On HDR10 outputs, let a fullscreen surface scan out directly when the plane can't apply the final PQ encode.
+Niri moves the encode to the CRTC gamma LUT after blending.
+This option has no effect while linear HDR blending or LLDV is active.
 
 This is aimed at Nvidia, whose plane color pipelines can decode, scale and gamut-convert content but always end in linear light, so SDR or non-BT.2020 content on an HDR output is otherwise always composited.
 With this flag, when a single surface covers the whole output and nothing else is visible, the plane is programmed to output linear light normalized to the display's peak luminance, and the CRTC gamma LUT encodes it to PQ in the same atomic commit.
-A cursor on the cursor plane doesn't prevent this: on those frames its image is converted to the same linear light instead of PQ, so the gamma LUT encodes it along with the surface (cursor images in both forms are cached, so moving in and out of the offload doesn't re-convert them).
+Niri converts a hardware cursor to the same linear space so the gamma LUT encodes it along with the surface.
 A composited cursor does prevent direct scanout, so don't combine this with `disable-cursor-plane` or `disable-cursor-plane-on-hdr`.
 
 This is experimental.
@@ -192,7 +196,7 @@ The option controls niri's compositor, not which GPU an application uses.
 For integrated-GPU desktop applications and discrete-GPU games, keep the integrated GPU as the primary GPU (or select it with [`render-drm-device`](#render-drm-device)) and launch games with the appropriate GPU selection settings.
 Moving a window to an output on another GPU does not force the application to switch GPUs, so cross-GPU copies may still be necessary for that window.
 Screen capture and other offscreen rendering may also require cross-GPU transfers.
-PipeWire captures can use DMA-BUF buffers allocated on their target output's GPU, including window captures and dynamic targets.
+SDR PipeWire captures can use DMA-BUF buffers allocated on their target output's GPU, including window captures and dynamic targets.
 When a target moves to another GPU, niri waits for outstanding writes, retires the old DMA-BUF buffers through a shared-memory negotiation, and offers buffers from the new GPU.
 Shared-memory capture remains available when local DMA-BUF allocation or import is unsupported, or the consumer prefers it.
 
@@ -246,6 +250,22 @@ debug {
     disable-pipewire-dmabuf
 }
 ```
+
+### `hdr-screencast`
+
+<sup>Since: next release</sup>
+
+Offer experimental 10-bit PQ/BT.2020 shared-memory formats alongside the usual SDR formats for [PipeWire monitor screencasts](./Screencasting.md#hdr-screencasts).
+This flag is off by default. It doesn't enable HDR on the output or force the receiver to use HDR.
+
+```kdl
+debug {
+    hdr-screencast
+}
+```
+
+Start a new cast after the monitor has switched to HDR.
+You can leave DMA-BUF enabled for SDR.
 
 ### `dbus-interfaces-in-non-session-instances`
 
@@ -419,13 +439,13 @@ debug {
 
 <sup>Since: next release</sup>
 
-By default, niri will try to output a 10-bit color format to the monitor (before falling back to 8-bit).
-However, this can currently cause problems on some Intel + NVIDIA mixed-GPU setups: the screen doesn't light up, or displays only white, etc.
+Skip probing 10-bit composition buffers and use an 8-bit framebuffer.
+Try this if the screen stays blank or turns white when you enable [`hdr`](./Configuration:-Outputs.md#hdr).
 
-Until this is fixed in Smithay, you can disable 10-bit color formats by setting this debug flag.
-
-In this tree, 10-bit formats are only attempted on outputs with HDR enabled; SDR outputs always use 8-bit.
-On HDR outputs, this flag keeps an 8-bit framebuffer while still sending the HDR signalling.
+Niri only probes 10-bit formats on HDR-capable outputs configured with `hdr`, including `mode="auto"` while the desktop is still in SDR.
+HDR10 signalling can still work with an 8-bit buffer, but gradients may show banding.
+LLDV requires a 10-bit buffer, so this flag causes it to fall back to HDR10.
+It doesn't set the HDMI link depth.
 
 ```kdl
 debug {
@@ -447,7 +467,8 @@ debug {
 
 Renders using Vulkan instead of OpenGL ES on the TTY backend.
 
-This is experimental, but feature-complete: custom-shader effects (borders, shadows, rounded corners, blur, xray backgrounds, window animations, custom animation shaders, HDR tone mapping) all render on the Vulkan renderer. wl_drm (legacy EGL buffer sharing) is unavailable; clients use dmabuf.
+This renderer is experimental. It supports custom shaders, effects and HDR tone mapping.
+Legacy EGL buffer sharing through `wl_drm` is unavailable. Clients can use DMA-BUF.
 
 ```kdl
 debug {

@@ -643,6 +643,24 @@ mod tests {
     }
 
     #[test]
+    fn hdr_screencast_default_and_merge() {
+        assert!(!do_parse("").debug.hdr_screencast);
+        let mut debug = do_parse("debug { hdr-screencast; }").debug;
+        debug.merge_with(&debug::DebugPart::default());
+        assert!(debug.hdr_screencast);
+        debug.merge_with(&debug::DebugPart {
+            hdr_screencast: Some(Flag(false)),
+            ..Default::default()
+        });
+        assert!(!debug.hdr_screencast);
+        assert!(
+            !do_parse("debug { hdr-screencast false; }")
+                .debug
+                .hdr_screencast
+        );
+    }
+
+    #[test]
     fn render_on_output_device_default_and_merge() {
         assert!(!do_parse("").debug.render_on_output_device);
 
@@ -2374,6 +2392,7 @@ mod tests {
                 ],
                 force_pipewire_invalid_modifier: false,
                 disable_pipewire_dmabuf: false,
+                hdr_screencast: false,
                 emulate_zero_presentation_time: false,
                 disable_resize_throttling: false,
                 disable_transactions: false,

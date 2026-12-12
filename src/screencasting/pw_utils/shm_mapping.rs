@@ -4,6 +4,8 @@ use std::{ptr, slice};
 use anyhow::{ensure, Context as _};
 use smithay::reexports::rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
+use super::format::HdrFormat;
+
 /// Owns a mapping of a sealed, fixed-size memfd. No references into it escape.
 #[derive(Debug)]
 pub(super) struct ShmMapping {
@@ -36,13 +38,21 @@ impl ShmMapping {
         Ok(Self { address, len })
     }
 
-    pub(super) fn copy_frame(&self, bytes: &[u8]) {
+    pub(super) fn copy_frame(&self, bytes: &[u8], hdr: Option<HdrFormat>) {
         let _span = tracy_client::span!();
 
         // SAFETY: The constructor's contract keeps the memory valid and ensures
         // exclusive access during this write. No references into the mapping escape.
         let buffer = unsafe { slice::from_raw_parts_mut(self.address.cast::<u8>(), self.len) };
-        buffer.copy_from_slice(bytes);
+        if let Some(format) = hdr {
+            // Pack directly into the dequeued slot, without an intermediate frame copy.
+            for (dst, src) in buffer.chunks_exact_mut(4).zip(bytes.chunks_exact(4)) {
+                let pixel = u32::from_le_bytes(src.try_into().unwrap());
+                dst.copy_from_slice(&format.pack(pixel).to_le_bytes());
+            }
+        } else {
+            buffer.copy_from_slice(bytes);
+        }
     }
 
     pub(super) fn clear(&self) {

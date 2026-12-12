@@ -70,6 +70,15 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         self.linear.as_ref()?.target_primaries
     }
 
+    #[cfg(feature = "xdp-gnome-screencast")]
+    pub fn effective_hdr(&self, hdr: HdrCapture) -> HdrCapture {
+        HdrCapture {
+            linear_blending: self.linear(),
+            target_primaries: self.target_primaries(),
+            ..hdr
+        }
+    }
+
     /// Select the space before building the scene, since animation snapshots and
     /// background effects can already render here. Return whether to invalidate age.
     pub fn prepare<R: NiriRenderer<Offscreen = T, NiriTextureId = S>>(

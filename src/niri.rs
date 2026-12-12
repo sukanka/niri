@@ -5266,8 +5266,9 @@ impl Niri {
             self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
         }
 
-        // Next, the screen transition texture.
-        {
+        // A transition can still hold a copy of the desktop from before the lock.
+        // Keep it out of both the lock frame and any captures of that frame.
+        if !self.is_locked() {
             if let Some(transition) = &state.screen_transition {
                 push(transition.render(ctx.target).into());
             }
@@ -5762,6 +5763,17 @@ impl Niri {
         // to err on the safe side.
         self.send_frame_callbacks(output);
         target_presentation_time
+    }
+
+    #[cfg(feature = "xdp-gnome-screencast")]
+    pub(crate) fn hdr_screencast_blend(&self, output: &Output) -> Option<HdrCapture> {
+        if !self.config.borrow().debug.hdr_screencast {
+            return None;
+        }
+        // A disabled HDR configuration can still have a previous PQ commit, and an
+        // enabled one can still be waiting for its first successful commit.
+        self.output_hdr_config(output)?;
+        hdr_capture_blend(output).ok()
     }
 
     fn render_captures(
