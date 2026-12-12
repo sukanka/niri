@@ -14,8 +14,16 @@ use super::{
     OutputHdrCaps, TtyOutputState,
 };
 
+#[derive(Clone, Default, PartialEq)]
+struct SinkName {
+    make: Option<String>,
+    model: Option<String>,
+    serial: Option<String>,
+}
+
 #[derive(Default, PartialEq)]
 pub(super) struct ConnectorHdrCaps {
+    name: SinkName,
     // Manufacturer, product and serial from a checksummed base block. Never log the serial.
     sink_id: Option<[u8; 8]>,
     /// An HF-EEODB reader may return only the base-advertised prefix after wake.
@@ -34,6 +42,7 @@ impl ConnectorHdrCaps {
             // Recheck the driver properties, but keep the targets from the complete EDID.
             return Some(Self {
                 sink_id: old.sink_id,
+                name: old.name.clone(),
                 legacy_prefix: old.legacy_prefix.clone(),
                 edid: old.edid,
                 dolby_vision: old.dolby_vision,
@@ -57,6 +66,11 @@ impl ConnectorHdrCaps {
                 // The validator requires a complete, well-positioned override in this case.
                 caps.legacy_prefix = Some(data[..256].into());
             }
+            caps.name = SinkName {
+                make: info.make(),
+                model: info.model(),
+                serial: info.serial(),
+            };
             caps.edid = EdidHdrInfo::from_edid(&info);
             caps.dolby_vision = DolbyVisionCapabilities::from_edid(data);
         } else if previous.is_some_and(|old| sink_id.is_none() || old.sink_id == sink_id) {
@@ -93,6 +107,20 @@ impl ConnectorHdrCaps {
         Some(caps)
     }
 
+    fn replacement_name(&self, old: &Self, connector: &str) -> Option<super::OutputName> {
+        // Some displays only have a serial in a text descriptor. A new identity must
+        // go through normal config matching even if modes and HDR properties agree.
+        if self.sink_id.is_none() || (self.sink_id == old.sink_id && self.name == old.name) {
+            return None;
+        }
+        Some(super::OutputName {
+            connector: connector.into(),
+            make: self.name.make.clone(),
+            model: self.name.model.clone(),
+            serial: self.name.serial.clone(),
+        })
+    }
+
     pub(super) fn supported(&self) -> bool {
         self.supports_bt2020 && self.supports_hdr_metadata && self.edid.pq
     }
@@ -123,8 +151,9 @@ impl OutputDevice {
         if !self.drm.is_active() || !niri.monitors_active {
             return false;
         }
-        let mut format_may_change = false;
+        let mut reconfigure = false;
         for (&crtc, surface) in &mut self.surfaces {
+            reconfigure |= surface.replacement_name.is_some();
             let Some(connector) = self.drm_scanner.connectors().get(&surface.connector) else {
                 continue;
             };
@@ -155,7 +184,11 @@ impl OutputDevice {
             else {
                 continue;
             };
-            format_may_change |= caps.supported() != surface.caps.supported();
+            if let Some(name) = caps.replacement_name(&surface.caps, &surface.name.connector) {
+                surface.replacement_name = Some(name);
+                reconfigure = true;
+            }
+            reconfigure |= caps.supported() != surface.caps.supported();
             caps.output_caps().set(&output);
             surface.ll_dv_bpc = caps.ll_dv_bpc(surface.compositor.format());
             surface.ll_dv_primaries = caps
@@ -174,7 +207,7 @@ impl OutputDevice {
             debug!(connector = surface.name.connector, hdr = surface.caps.supported(), ll_dv_bpc = ?surface.ll_dv_bpc, "updated connector color capabilities");
             niri.queue_redraw(&output);
         }
-        format_may_change
+        reconfigure
     }
 
     pub(super) fn schedule_hdr_probe(&mut self, niri: &Niri, node: DrmNode) {
@@ -204,7 +237,7 @@ impl OutputDevice {
                         device.hdr_probe_timer = None;
                     }
                     if device.refresh_hdr_caps(&mut state.niri, node) {
-                        // Only a change in PQ eligibility can require a new scanout format list.
+                        // Re-evaluate config on sink replacement or changed PQ eligibility.
                         tty.on_output_config_changed(&mut state.niri);
                     }
                     next.map_or(TimeoutAction::Drop, TimeoutAction::ToDuration)
@@ -297,6 +330,23 @@ mod tests {
         data[255] ^= 1;
         let recovered = ConnectorHdrCaps::from_edid(&data, Some(&other)).unwrap();
         assert!(recovered.dolby_vision.is_some());
+    }
+
+    #[test]
+    fn identity_changes_reselect_monitor_rules_but_hdr_edits_do_not() {
+        let data = display();
+        let old = ConnectorHdrCaps::from_edid(&data, None).unwrap();
+        let mut caps = ConnectorHdrCaps::from_edid(&data, Some(&old)).unwrap();
+        caps.edid.max_luminance = 600;
+        caps.dolby_vision = None;
+        assert!(caps.replacement_name(&old, "HDMI-A-1").is_none());
+        caps.name.serial = Some("other".into());
+        let replacement = caps.replacement_name(&old, "HDMI-A-1").unwrap();
+        assert_eq!(replacement.connector, "HDMI-A-1");
+        assert_eq!(replacement.serial.as_deref(), Some("other"));
+        assert!(ConnectorHdrCaps::default()
+            .replacement_name(&old, "HDMI-A-1")
+            .is_none());
     }
 
     #[test]

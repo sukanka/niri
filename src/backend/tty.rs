@@ -422,6 +422,7 @@ struct TtyOutputState {
 
 struct Surface {
     name: OutputName,
+    replacement_name: Option<OutputName>,
     compositor: GbmDrmCompositor,
     connector: connector::Handle,
     caps: ConnectorHdrCaps,
@@ -1509,35 +1510,8 @@ impl Tty {
             }
         }
 
-        for (crtc, mut info) in added {
-            // Make/model/serial can match exactly between different physical monitors. This doesn't
-            // happen often, but our Layout does not support such duplicates and will panic.
-            //
-            // As a workaround, search for duplicates, and unname the new connectors if one is
-            // found. Connector names are always unique.
-            let name = &mut info.name;
-            let formatted = name.format_make_model_serial_or_connector();
-            for info in self.devices.values().flat_map(|d| d.known_crtcs.values()) {
-                if info.name.matches(&formatted) {
-                    let connector = mem::take(&mut name.connector);
-                    warn!(
-                        "new connector {connector} duplicates make/model/serial \
-                         of existing connector {}, unnaming",
-                        info.name.connector,
-                    );
-                    *name = OutputName {
-                        connector,
-                        make: None,
-                        model: None,
-                        serial: None,
-                    };
-                    break;
-                }
-            }
-
-            // Insert it right away so next added connector will check against this one too.
-            let device = self.devices.get_mut(&node).unwrap();
-            device.known_crtcs.insert(crtc, info);
+        for (crtc, info) in added {
+            self.register_crtc(node, crtc, info);
         }
 
         // If the device was just added or resumed, we need to cleanup any disconnected connectors
@@ -1609,6 +1583,30 @@ impl Tty {
             .get_mut(&node)
             .unwrap()
             .schedule_hdr_probe(niri, node);
+    }
+
+    fn register_crtc(&mut self, node: DrmNode, crtc: crtc::Handle, mut info: CrtcInfo) {
+        // Layout requires unique names, even for two monitors with identical EDIDs.
+        let name = &mut info.name;
+        let formatted = name.format_make_model_serial_or_connector();
+        for other in self.devices.values().flat_map(|d| d.known_crtcs.values()) {
+            if other.name.matches(&formatted) {
+                warn!(
+                    connector = name.connector,
+                    other = other.name.connector,
+                    "duplicate make/model/serial, using connector name"
+                );
+                name.make = None;
+                name.model = None;
+                name.serial = None;
+                break;
+            }
+        }
+        self.devices
+            .get_mut(&node)
+            .unwrap()
+            .known_crtcs
+            .insert(crtc, info);
     }
 
     fn device_removed(&mut self, device_id: dev_t, niri: &mut Niri) {
@@ -2319,6 +2317,7 @@ impl Tty {
 
         let mut surface = Surface {
             name: output_name,
+            replacement_name: None,
             connector: connector.handle(),
             caps,
             ll_dv_primaries: dolby_vision.and_then(|dv| target_primaries(dv.primaries)),
@@ -3944,9 +3943,37 @@ impl Tty {
         false
     }
 
+    /// A logical removal can complete a pending session lock. The monitor is still
+    /// attached, so its old pixels must have been cleared before remove_output().
+    fn disconnect_for_config(
+        &mut self,
+        niri: &mut Niri,
+        node: DrmNode,
+        crtc: crtc::Handle,
+    ) -> bool {
+        use crate::niri::LockState;
+        if matches!(
+            niri.lock_state,
+            LockState::WaitingForSurfaces { .. } | LockState::Locking { .. }
+        ) {
+            let surface = self
+                .devices
+                .get_mut(&node)
+                .unwrap()
+                .surfaces
+                .get_mut(&crtc)
+                .unwrap();
+            if let Err(err) = surface.compositor.clear() {
+                warn!("keeping output attached while locking after a failed clear: {err:?}");
+                return false;
+            }
+        }
+        self.connector_disconnected(niri, node, crtc);
+        true
+    }
+
     pub fn on_output_config_changed(&mut self, niri: &mut Niri) {
         let _span = tracy_client::span!("Tty::on_output_config_changed");
-        let locked = niri.is_locked();
 
         // If we're inactive, we can't do anything, so just set a flag for later.
         if !self.session.is_active() {
@@ -3954,6 +3981,36 @@ impl Tty {
             return;
         }
         self.update_output_config_on_resume = false;
+
+        // An HDMI switch can replace the physical sink without a disconnect event.
+        // Recreate only those outputs whose identity actually changed, so the new
+        // monitor gets its own output name, rules and Wayland physical properties.
+        let mut replacements = Vec::new();
+        for (&node, device) in &self.devices {
+            for (&crtc, surface) in &device.surfaces {
+                if let Some(name) = &surface.replacement_name {
+                    replacements.push((node, crtc, name.clone()));
+                }
+            }
+        }
+        for (node, crtc, name) in replacements {
+            if self.disconnect_for_config(niri, node, crtc) {
+                self.devices
+                    .get_mut(&node)
+                    .unwrap()
+                    .known_crtcs
+                    .remove(&crtc);
+                self.register_crtc(
+                    node,
+                    crtc,
+                    CrtcInfo {
+                        id: OutputId::next(),
+                        name,
+                    },
+                );
+            }
+        }
+        let locked = niri.is_locked();
 
         // Figure out if we should disable laptop panels.
         let disable_laptop_panels = self.should_disable_laptop_panels(niri.is_lid_closed);
@@ -3964,6 +4021,9 @@ impl Tty {
 
         for (&node, device) in &mut self.devices {
             for (&crtc, surface) in device.surfaces.iter_mut() {
+                if surface.replacement_name.is_some() {
+                    continue;
+                }
                 let config = self
                     .config
                     .borrow()
@@ -4152,7 +4212,9 @@ impl Tty {
         }
 
         for (node, crtc) in to_disconnect {
-            self.connector_disconnected(niri, node, crtc);
+            if !self.disconnect_for_config(niri, node, crtc) {
+                to_connect.retain(|(n, _, c, _)| (*n, *c) != (node, crtc));
+            }
         }
 
         // Sort by output name to get more predictable first focused output at initial compositor
