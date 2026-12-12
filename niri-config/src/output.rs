@@ -238,6 +238,9 @@ pub struct Hdr {
     /// This forces composition, including the cursor, when supported.
     #[knuffel(child, unwrap(argument), default)]
     pub linear_blending: bool,
+    /// Dither the final FP16 to PQ conversion when compositing to a 10-bit output.
+    #[knuffel(child, unwrap(argument), default)]
+    pub dither: bool,
     /// Luminance, in cd/m² (nits), that SDR white (the value 1.0) is mapped to while the output is
     /// in HDR mode. Defaults to 203 cd/m² (the BT.2408 reference white) when unset.
     #[knuffel(child, unwrap(argument))]
@@ -720,6 +723,7 @@ mod tests {
             assert_eq!(hdr.signal, HdrSignal::Hdr10);
             assert_eq!(hdr.mode, HdrMode::Auto);
             assert!(!hdr.linear_blending);
+            assert!(!hdr.dither);
         }
         assert_eq!(Hdr::default().signal, HdrSignal::Hdr10);
     }
@@ -736,6 +740,16 @@ mod tests {
         }
         let invalid = r#"output "DP-1" { hdr { linear-blending "true"; }; }"#;
         assert!(crate::Config::parse_mem(invalid).is_err());
+    }
+
+    #[test]
+    fn parse_hdr_dither() {
+        let config = crate::Config::parse_mem(
+            r#"output "DP-1" { hdr { linear-blending true; dither true; }; }"#,
+        )
+        .unwrap();
+        assert!(config.outputs.0[0].hdr.as_ref().unwrap().dither);
+        assert!(crate::Config::parse_mem(r#"output "DP-1" { hdr { dither "true"; }; }"#).is_err());
     }
 
     #[test]

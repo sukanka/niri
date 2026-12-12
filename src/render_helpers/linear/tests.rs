@@ -9,6 +9,7 @@ use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::tests::gpu;
 
 mod hdr;
+mod precision;
 
 const HDR: Option<(f64, f64)> = Some((203., 1000.));
 const PQ: ContentColor = ContentColor::HdrPq {

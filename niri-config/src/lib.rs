@@ -1259,6 +1259,7 @@ mod tests {
                                 mode: On,
                                 signal: Hdr10,
                                 linear_blending: false,
+                                dither: false,
                                 reference_luminance: Some(
                                     FloatOrInt(
                                         203.0,

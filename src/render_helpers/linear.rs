@@ -34,6 +34,7 @@ pub(crate) struct HdrCapture {
 #[derive(Debug)]
 pub(crate) struct OutputComposition<T, S> {
     color: FrameColor,
+    dither_10bit: bool,
     invalidate: bool,
     // Keep a failed allocation keyed by context and size too. Retry on a mode,
     // renderer or configuration change instead of allocating every repaint.
@@ -54,6 +55,7 @@ impl<T, S> Default for OutputComposition<T, S> {
     fn default() -> Self {
         Self {
             color: FrameColor::default(),
+            dither_10bit: false,
             invalidate: false,
             key: None,
             linear: None,
@@ -79,6 +81,11 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         }
     }
 
+    /// Set before `prepare` for a 10-bit scanout buffer. Captures leave this off.
+    pub fn set_dither_10bit(&mut self, enabled: bool) {
+        self.dither_10bit = enabled;
+    }
+
     /// Select the space before building the scene, since animation snapshots and
     /// background effects can already render here. Return whether to invalidate age.
     pub fn prepare<R: NiriRenderer<Offscreen = T, NiriTextureId = S>>(
@@ -90,7 +97,7 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         target_primaries: Option<Chromaticities>,
     ) -> bool {
         let key = (requested && blend.is_some()).then(|| (renderer.context_id().erased(), size));
-        let changed = self.key != key;
+        let mut changed = self.key != key;
         if changed {
             self.key = key;
             self.linear = None;
@@ -106,6 +113,9 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         let color = FrameColor::output(blend, self.linear());
         let previous = self.target_primaries();
         if let Some(linear) = &mut self.linear {
+            let mode = if self.dither_10bit { 2. } else { 1. };
+            changed |= linear.encode.encode_pq != mode;
+            linear.encode.encode_pq = mode;
             linear.set_target(target_primaries, color.max_luminance);
         }
         let changed = changed || self.color != color || previous != self.target_primaries();
@@ -157,6 +167,8 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         hdr: HdrCapture,
         mut draw: impl FnMut(&mut R, &mut Self) -> V,
     ) -> V {
+        // Even a 10-bit capture must not bake in the display's dither pattern.
+        let dither_10bit = std::mem::take(&mut self.dither_10bit);
         let blend = Some((hdr.reference_luminance, hdr.peak_luminance));
         self.prepare(
             renderer,
@@ -172,6 +184,7 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
             result = draw(renderer, self);
         }
         self.finish(renderer);
+        self.dither_10bit = dither_10bit;
         result
     }
 

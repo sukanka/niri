@@ -2757,6 +2757,7 @@ impl Tty {
             edid_hdr,
             peak_override,
             linear_requested,
+            dither,
             fullscreen_hdr,
         ) = {
             let config = self.config.borrow();
@@ -2839,7 +2840,8 @@ impl Tty {
                     .edid_hdr
                     .for_frame(staged, surface.dolby_vision, peak),
                 peak,
-                hdr_config.is_some_and(|h| h.linear_blending),
+                hdr_config.as_ref().is_some_and(|h| h.linear_blending),
+                hdr_config.is_some_and(|h| h.dither),
                 fullscreen_hdr,
             )
         };
@@ -2878,6 +2880,9 @@ impl Tty {
         // Prepare before building snapshots. Only the staged HDR signal may use
         // linear composition, and a failed FP16 probe must leave the fast path intact.
         let display_primaries = surface.ll_dv_primaries.filter(|_| blend_ll_dv);
+        surface.composition.set_dither_10bit(
+            dither && HDR_TEN_BIT_COLOR_FORMATS.contains(&surface.compositor.format()),
+        );
         let changed = surface.composition.prepare(
             &mut renderer,
             output.current_mode().unwrap().size,
