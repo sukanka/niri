@@ -5085,7 +5085,9 @@ fn is_ll_dv_state(state: ConnectorColorState) -> bool {
     }
     state.hdmi_vsif.is_some_and(|vsif| {
         let bytes = vsif.as_bytes();
-        bytes.len() >= 4 && bytes[..3] == [0x46, 0xd0, 0] && bytes[3] & 3 == 3
+        // NVIDIA provides the payload without the HDMI header or checksum. Require
+        // the full form emitted by this backend, including the Dolby and LL bits.
+        bytes.len() == 27 && bytes[..3] == [0x46, 0xd0, 0] && bytes[3] & 3 == 3
     })
 }
 
@@ -5111,9 +5113,10 @@ fn publish_committed_frame(output: &Output, surface: &mut Surface) {
 fn connector_hdr_signal(state: ConnectorColorState) -> Option<niri_ipc::OutputHdrSignal> {
     if is_ll_dv_state(state) {
         Some(niri_ipc::OutputHdrSignal::LowLatencyDolbyVision)
-    } else if state
-        .hdr_metadata
-        .is_some_and(|metadata| metadata.eotf == Eotf::SmpteSt2084)
+    } else if state.hdmi_vsif.is_none()
+        && state
+            .hdr_metadata
+            .is_some_and(|metadata| metadata.eotf == Eotf::SmpteSt2084)
     {
         Some(niri_ipc::OutputHdrSignal::Hdr10)
     } else {
@@ -6334,15 +6337,39 @@ mod tests {
             }),
             None
         );
-        // A foreign vendor payload or the DV OUI without both LLDV flags is not LLDV.
+        // A stale VSIF alongside static PQ metadata is an ambiguous transport.
+        assert_eq!(
+            connector_hdr_signal(ConnectorColorState {
+                hdr_metadata: Some(metadata),
+                ..automatic
+            }),
+            None
+        );
         for state in [pending, automatic] {
-            for payload in [[0x01, 0x02, 0x03, 0x03], [0x46, 0xd0, 0x00, 0x01]] {
+            let payload = HdmiVsifMetadata::low_latency_dolby_vision();
+            for len in 3..27 {
                 assert_eq!(
                     connector_hdr_signal(ConnectorColorState {
-                        hdmi_vsif: HdmiVsifMetadata::new(&payload),
+                        hdmi_vsif: HdmiVsifMetadata::new(&payload.as_bytes()[..len]),
                         ..state
                     }),
                     None
+                );
+            }
+            for (prefix, valid) in [
+                ([0x01, 0x02, 0x03, 0x03], false),
+                ([0x46, 0xd0, 0x00, 0x01], false),
+                ([0x46, 0xd0, 0x00, 0x02], false),
+                ([0x46, 0xd0, 0x00, 0x83], true),
+            ] {
+                let mut bytes = [0; 27];
+                bytes[..4].copy_from_slice(&prefix);
+                assert_eq!(
+                    connector_hdr_signal(ConnectorColorState {
+                        hdmi_vsif: HdmiVsifMetadata::new(&bytes),
+                        ..state
+                    }),
+                    valid.then_some(OutputHdrSignal::LowLatencyDolbyVision)
                 );
             }
         }
