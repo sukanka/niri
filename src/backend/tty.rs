@@ -2574,77 +2574,72 @@ impl Tty {
                 frame.user_data.lock_id.clone(),
             )
         });
-        let mut lock_result = None;
-        match surface.compositor.frame_submitted() {
-            Ok(FrameData {
-                lock_id,
-                presentation_feedbacks: mut feedback,
-                target_presentation_time,
-                ..
-            }) => {
-                // Only the returned frame has finished scan-out. A newly pending
-                // frame still needs its own flip, even if its commit succeeded here.
-                lock_result = lock_id.map(|id| (id, true));
-                let refresh = match refresh_interval {
-                    Some(refresh) => {
-                        if output_state.frame_clock.vrr() {
-                            Refresh::Variable(refresh)
-                        } else {
-                            Refresh::Fixed(refresh)
-                        }
-                    }
-                    None => Refresh::Unknown,
-                };
-
-                // FIXME: ideally should be monotonically increasing for a surface.
-                let seq = meta.sequence as u64;
-                let mut flags = wp_presentation_feedback::Kind::HwCompletion;
-
-                if presentation_mode != Some(PresentationMode::Async) {
-                    flags.insert(wp_presentation_feedback::Kind::Vsync);
+        // A failure submitting the queued frame cannot undo the flip we just observed.
+        let (presented, submission) = surface.compositor.frame_submitted_with_result()?;
+        let FrameData {
+            lock_id: presented_lock,
+            presentation_feedbacks: mut feedback,
+            target_presentation_time,
+            ..
+        } = presented;
+        let mut failed_lock = None;
+        let refresh = match refresh_interval {
+            Some(refresh) => {
+                if output_state.frame_clock.vrr() {
+                    Refresh::Variable(refresh)
+                } else {
+                    Refresh::Fixed(refresh)
                 }
+            }
+            None => Refresh::Unknown,
+        };
 
-                if !presentation_time.is_zero() {
-                    flags.insert(wp_presentation_feedback::Kind::HwClock);
-                }
+        // FIXME: ideally should be monotonically increasing for a surface.
+        let seq = meta.sequence as u64;
+        let mut flags = wp_presentation_feedback::Kind::HwCompletion;
 
-                feedback.presented::<_, smithay::utils::Monotonic>(time, refresh, seq, flags);
+        if presentation_mode != Some(PresentationMode::Async) {
+            flags.insert(wp_presentation_feedback::Kind::Vsync);
+        }
 
-                if !presentation_time.is_zero() {
-                    let misprediction_s =
-                        presentation_time.as_secs_f64() - target_presentation_time.as_secs_f64();
-                    tracy_client::Client::running().unwrap().plot(
-                        surface.presentation_misprediction_plot_name,
-                        misprediction_s * 1000.,
+        if !presentation_time.is_zero() {
+            flags.insert(wp_presentation_feedback::Kind::HwClock);
+        }
+
+        feedback.presented::<_, smithay::utils::Monotonic>(time, refresh, seq, flags);
+
+        if !presentation_time.is_zero() {
+            let misprediction_s =
+                presentation_time.as_secs_f64() - target_presentation_time.as_secs_f64();
+            tracy_client::Client::running().unwrap().plot(
+                surface.presentation_misprediction_plot_name,
+                misprediction_s * 1000.,
+            );
+        }
+        if let Err(err) = submission {
+            if let Some((attempted, key, lock_id)) = queued {
+                // A queued frame can predate a VRR change, config reload or VT switch.
+                // Do not spend the new link's retry budget on its failure.
+                if key != surface.color_retries.key(surface.compositor.vrr_enabled()) {
+                    // Re-stage any outstanding neutral/clear step on the current link.
+                    // The obsolete failure must not block cleanup or reject the new target.
+                    surface.color_update_deferred = true;
+                    surface.last_blend = None;
+                    restore_accepted_color_state(surface);
+                } else {
+                    recover_after_submission_error(
+                        surface,
+                        attempted,
+                        output_state.frame_clock.vrr(),
+                        &err,
                     );
                 }
-            }
-            Err(FrameError::EmptyFrame) => (),
-            Err(err) => {
-                if let Some((attempted, key, lock_id)) = queued {
-                    // A queued frame can predate a VRR change, config reload or VT switch.
-                    // Do not spend the new link's retry budget on its failure.
-                    if key != surface.color_retries.key(surface.compositor.vrr_enabled()) {
-                        // Re-stage any outstanding neutral/clear step on the current link.
-                        // The obsolete failure must not block cleanup or reject the new target.
-                        surface.color_update_deferred = true;
-                        surface.last_blend = None;
-                        restore_accepted_color_state(surface);
-                    } else {
-                        recover_after_submission_error(
-                            surface,
-                            attempted,
-                            output_state.frame_clock.vrr(),
-                            &err,
-                        );
-                    }
-                    if !surface.color_update_deferred && !surface.retry_vrr() {
-                        lock_result = lock_id.map(|id| (id, false));
-                    }
+                if !surface.color_update_deferred && !surface.retry_vrr() {
+                    failed_lock = lock_id;
                 }
-                let err: SwapBuffersError = err.into();
-                warn!("error marking frame as submitted: {err:?}");
             }
+            let err: SwapBuffersError = err.into();
+            warn!("error submitting queued frame: {err:?}");
         }
 
         // This timestamp belongs to the old frame. Submitting the queued frame can
@@ -2695,8 +2690,11 @@ impl Tty {
         if vrr_changed {
             self.refresh_ipc_outputs(niri);
         }
-        if let Some((id, presented)) = lock_result {
-            niri.finish_lock_frame(&output, id, presented);
+        if let Some(id) = presented_lock {
+            niri.finish_lock_frame(&output, id, true);
+        }
+        if let Some(id) = failed_lock {
+            niri.finish_lock_frame(&output, id, false);
         }
         Some(output)
     }
