@@ -1,4 +1,4 @@
-//! Opt-in hardware diagnostic: no window, DRM master, modeset, or real session lock.
+//! Opt-in hardware tests: no window, DRM master, modeset, or real session lock.
 //!
 //! Run only on a machine with two render nodes. Source/target default to the AMD/NVIDIA
 //! nodes on the development laptop; override NIRI_MULTIGPU_SOURCE/TARGET if needed.
@@ -21,7 +21,7 @@ use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::GpuManager;
 use smithay::backend::renderer::utils::Buffer as WaylandBuffer;
 use smithay::backend::renderer::{
-    Bind, Color32F, ExportMem, Frame, ImportDmaWl, Offscreen, Renderer,
+    Bind, Color32F, ExportMem, Frame, ImportDmaWl, Offscreen, Renderer, Texture,
 };
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -32,6 +32,14 @@ use smithay::wayland::compositor::with_states;
 use super::Fixture;
 
 type Api = GbmGlesBackend<GlesRenderer, DeviceFd>;
+
+struct TestGpus {
+    producer: GlesRenderer,
+    allocator: GbmAllocator<DeviceFd>,
+    manager: GpuManager<Api>,
+    source_node: DrmNode,
+    target_node: DrmNode,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum ImportPath {
@@ -122,14 +130,21 @@ fn dummy_surface() -> (Fixture, WlSurface) {
     (fixture, surface)
 }
 
-fn color(index: usize) -> [u8; 4] {
-    // Four colors with three source slots ensure a reused client buffer changes contents.
-    match index % 4 {
-        0 => [255, 0, 0, 255],
-        1 => [0, 255, 0, 255],
-        2 => [0, 0, 255, 255],
-        _ => [255, 255, 0, 255],
+const GRAYS: [u32; 4] = [509, 510, 511, 512];
+
+fn colors(index: usize, ten_bit: bool) -> [[u32; 3]; 2] {
+    if ten_bit {
+        // Adjacent grays expose 8-bit intermediates. The undamaged half catches channel swaps.
+        return [[GRAYS[index]; 3], [257, 510, 769]];
     }
+    // Four colors with three source slots ensure a reused client buffer changes contents.
+    let top = match index % 4 {
+        0 => [255, 0, 0],
+        1 => [0, 255, 0],
+        2 => [0, 0, 255],
+        _ => [255, 255, 0],
+    };
+    [top, [255, 0, 255]]
 }
 
 fn fill_source(
@@ -137,20 +152,16 @@ fn fill_source(
     buffer: &mut Dmabuf,
     size: i32,
     index: usize,
+    ten_bit: bool,
 ) -> anyhow::Result<()> {
-    let top = color(index);
-    let top = Color32F::new(
-        f32::from(top[0]) / 255.,
-        f32::from(top[1]) / 255.,
-        f32::from(top[2]) / 255.,
-        1.,
-    );
+    let max = if ten_bit { 1023. } else { 255. };
+    let [top, bottom] = colors(index, ten_bit).map(|rgb| {
+        let [r, g, b] = rgb.map(|v| v as f32 / max);
+        Color32F::new(r, g, b, 1.)
+    });
     let mut target = renderer.bind(buffer)?;
     let mut frame = renderer.render(&mut target, (size, size).into(), Transform::Normal)?;
-    frame.clear(
-        Color32F::new(1., 0., 1., 1.),
-        &[Rectangle::from_size((size, size).into())],
-    )?;
+    frame.clear(bottom, &[Rectangle::from_size((size, size).into())])?;
     frame.clear(
         top,
         &[Rectangle::new((0, 0).into(), (size, size / 2).into())],
@@ -161,41 +172,45 @@ fn fill_source(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_case(
-    producer: &mut GlesRenderer,
-    allocator: &mut GbmAllocator<DeviceFd>,
-    gpus: &mut GpuManager<Api>,
-    source_node: DrmNode,
-    target_node: DrmNode,
+    gpu: &mut TestGpus,
+    source_format: Fourcc,
     path: ImportPath,
     sync_action: SyncAction,
     serial: bool,
 ) -> anyhow::Result<Outcome> {
-    let size = parameter("NIRI_MULTIGPU_SIZE", 256, 512) as i32;
-    let frames = if serial {
-        4
+    let source_node = gpu.source_node;
+    let target_node = gpu.target_node;
+    let ten_bit = source_format != Fourcc::Abgr8888;
+    let target_format = if ten_bit {
+        Fourcc::Abgr2101010
     } else {
-        parameter("NIRI_MULTIGPU_FRAMES", 32, 64)
+        Fourcc::Abgr8888
     };
-    let repeats = if serial {
-        1
+    let (size, frames, repeats, batch_size) = if ten_bit {
+        // Submit all four levels before readback so the first source slot is reused.
+        (64, GRAYS.len(), 1, GRAYS.len())
     } else {
-        parameter("NIRI_MULTIGPU_REPEATS", 64, 128)
-    };
-    let batch_size = if serial {
-        1
-    } else {
-        parameter("NIRI_MULTIGPU_BATCH", 8, 16)
+        let size = parameter("NIRI_MULTIGPU_SIZE", 256, 512) as i32;
+        if serial {
+            (size, 4, 1, 1)
+        } else {
+            (
+                size,
+                parameter("NIRI_MULTIGPU_FRAMES", 32, 64),
+                parameter("NIRI_MULTIGPU_REPEATS", 64, 128),
+                parameter("NIRI_MULTIGPU_BATCH", 8, 16),
+            )
+        }
     };
     let full: Rectangle<i32, Physical> = Rectangle::from_size((size, size).into());
     let top_damage: Rectangle<i32, Buffer> = Rectangle::new((0, 0).into(), (size, size / 2).into());
     let native = std::env::var_os("NIRI_MULTIGPU_NATIVE").is_some();
     let modifiers = if native {
-        Bind::<Dmabuf>::supported_formats(producer)
+        Bind::<Dmabuf>::supported_formats(&gpu.producer)
             .unwrap_or_default()
             .iter()
-            .filter(|format| format.code == Fourcc::Abgr8888)
+            .filter(|format| format.code == source_format)
             .map(|format| format.modifier)
             .collect::<Vec<_>>()
     } else {
@@ -203,14 +218,21 @@ fn run_case(
     };
     let mut buffers = (0..3)
         .map(|_| {
-            allocator
-                .create_buffer(size as u32, size as u32, Fourcc::Abgr8888, &modifiers)
+            gpu.allocator
+                .create_buffer(size as u32, size as u32, source_format, &modifiers)
                 .context("allocate AMD source buffer")?
                 .export()
                 .context("export AMD source buffer")
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     for buffer in &buffers {
+        if ten_bit {
+            ensure!(
+                buffer.format().code == source_format,
+                "expected {source_format:?} source, got {:?}",
+                buffer.format()
+            );
+        }
         buffer.set_node(match path {
             ImportPath::Unspecified => None,
             ImportPath::SourceHint => Some(source_node),
@@ -251,8 +273,8 @@ fn run_case(
     let mut pending: Vec<(usize, GlesTexture)> = Vec::new();
     for index in 0..frames {
         let slot = index % buffers.len();
-        fill_source(producer, &mut buffers[slot], size, index)?;
-        let mut consumer = gpus.single_renderer(&target_node)?;
+        fill_source(&mut gpu.producer, &mut buffers[slot], size, index, ten_bit)?;
+        let mut consumer = gpu.manager.single_renderer(&target_node)?;
         let damage = if index == 0 {
             Rectangle::from_size((size, size).into())
         } else {
@@ -274,8 +296,7 @@ fn run_case(
             eprintln!("import case={path:?} serial={serial} slot={slot} selected={:?} source={source_node} target={target_node}", buffers[slot].node());
         }
 
-        let mut target: GlesTexture =
-            consumer.create_buffer(Fourcc::Abgr8888, (size, size).into())?;
+        let mut target: GlesTexture = consumer.create_buffer(target_format, (size, size).into())?;
         let sync = {
             let mut framebuffer = consumer.bind(&mut target)?;
             let mut frame =
@@ -320,16 +341,31 @@ fn run_case(
                 let mapping = raw.copy_texture(
                     &target,
                     Rectangle::from_size((size, size).into()),
-                    Fourcc::Abgr8888,
+                    target_format,
                 )?;
                 let pixels = raw.map_texture(&mapping)?;
+                if ten_bit {
+                    ensure!(
+                        target.format() == Some(target_format)
+                            && Texture::format(&mapping) == Some(target_format)
+                            && pixels.len() == (size * size * 4) as usize,
+                        "expected a full ABGR2101010 target and readback"
+                    );
+                }
+                let [top, bottom] = colors(frame_index, ten_bit).map(|[r, g, b]| {
+                    if ten_bit {
+                        (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes()
+                    } else {
+                        [r as u8, g as u8, b as u8, 255]
+                    }
+                });
                 let mut mismatched = 0;
                 let mut first = None;
                 for (offset, pixel) in pixels.chunks_exact(4).enumerate() {
                     let expected = if offset / (size as usize) < (size / 2) as usize {
-                        color(frame_index)
+                        top
                     } else {
-                        [255, 0, 255, 255]
+                        bottom
                     };
                     if pixel != expected {
                         mismatched += 1;
@@ -356,9 +392,7 @@ fn run_case(
     Ok(outcome)
 }
 
-#[test]
-#[ignore = "manual AMD/NVIDIA render-node test; no display access; run with --nocapture"]
-fn cross_gpu_client_buffer_reuse() -> anyhow::Result<()> {
+fn setup() -> anyhow::Result<TestGpus> {
     super::gpu::init_logging();
     let source =
         std::env::var("NIRI_MULTIGPU_SOURCE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
@@ -373,30 +407,34 @@ fn cross_gpu_client_buffer_reuse() -> anyhow::Result<()> {
         "source must be a hardware renderer"
     );
     eprintln!("SOURCE {source}: {}", renderer_name(&mut producer)?);
-    let mut allocator = GbmAllocator::new(source_gbm.clone(), GbmBufferFlags::RENDERING);
+    let allocator = GbmAllocator::new(source_gbm.clone(), GbmBufferFlags::RENDERING);
     let mut api: Api = GbmGlesBackend::default();
     api.add_node(source_node, source_gbm)?;
     api.add_node(target_node, target_gbm)?;
-    let mut gpus = GpuManager::new(api)?;
+    let mut manager = GpuManager::new(api)?;
     {
-        let mut renderer = gpus.single_renderer(&target_node)?;
+        let mut renderer = manager.single_renderer(&target_node)?;
         let raw: &mut GlesRenderer = renderer.as_mut();
         ensure!(!raw.is_software(), "target must be a hardware renderer");
         eprintln!("TARGET {target}: {}", renderer_name(raw)?);
     }
+    Ok(TestGpus {
+        producer,
+        allocator,
+        manager,
+        source_node,
+        target_node,
+    })
+}
+
+#[test]
+#[ignore = "manual AMD/NVIDIA render-node test; no display access; run with --nocapture"]
+fn cross_gpu_client_buffer_reuse() -> anyhow::Result<()> {
+    let mut gpu = setup()?;
     let diagnostic = std::env::var_os("NIRI_MULTIGPU_DIAGNOSTIC").is_some();
     let mut failed = Vec::new();
     for path in [ImportPath::Unspecified, ImportPath::SourceHint] {
-        let sanity = run_case(
-            &mut producer,
-            &mut allocator,
-            &mut gpus,
-            source_node,
-            target_node,
-            path,
-            SyncAction::None,
-            true,
-        )?;
+        let sanity = run_case(&mut gpu, Fourcc::Abgr8888, path, SyncAction::None, true)?;
         ensure!(
             sanity.mismatched_frames == 0,
             "serial sanity failed; this is not evidence of a reuse race: {sanity:?}"
@@ -414,16 +452,7 @@ fn cross_gpu_client_buffer_reuse() -> anyhow::Result<()> {
             if !diagnostic && sync_action != SyncAction::Tracked && !shadow_regression {
                 continue;
             }
-            let outcome = run_case(
-                &mut producer,
-                &mut allocator,
-                &mut gpus,
-                source_node,
-                target_node,
-                path,
-                sync_action,
-                false,
-            )?;
+            let outcome = run_case(&mut gpu, Fourcc::Abgr8888, path, sync_action, false)?;
             // Unsynchronized direct imports are a negative control, not production behavior.
             // DMA shadows must be safe even without an explicit Wayland read scope.
             let must_match = outcome.direct_imports == 0
@@ -434,5 +463,21 @@ fn cross_gpu_client_buffer_reuse() -> anyhow::Result<()> {
         }
     }
     ensure!(failed.is_empty(), "cross-GPU frame corruption: {failed:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual AMD/NVIDIA 10-bit render-node test; no display access; run with --nocapture"]
+fn cross_gpu_10bit_precision() -> anyhow::Result<()> {
+    let mut gpu = setup()?;
+    for source_format in [Fourcc::Abgr2101010, Fourcc::Abgr16161616f] {
+        for path in [ImportPath::SourceHint, ImportPath::Unspecified] {
+            let outcome = run_case(&mut gpu, source_format, path, SyncAction::Tracked, false)?;
+            ensure!(
+                outcome.tracked_frames == GRAYS.len() && outcome.mismatched_frames == 0,
+                "{source_format:?} to ABGR2101010 precision loss: {outcome:?}"
+            );
+        }
+    }
     Ok(())
 }
