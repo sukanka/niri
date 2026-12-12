@@ -39,7 +39,16 @@ For a committed [LLDV signal](./Configuration:-Outputs.md#low-latency-dolby-visi
 - `explicit` means niri requested `hdmi_requested_format` and `hdmi_requested_bpc` through the NVIDIA connector properties.
 - `automatic` means niri sent the Dolby Vision InfoFrame and left format and depth to the driver. Both request fields are `null`.
 
+`hdr_details.hdmi_link_fallback_reason` can explain why an automatic request replaced an explicit one. It is omitted during a transition or when the reason is unknown.
+The separate `fallback_reason` describes an HDR signal change, for example from LLDV to HDR10.
 Neither mode measures the physical HDMI format or bit depth.
+
+On a committed LLDV output, `hdr_details.dolby_vision_gamut_advertised` reports whether niri publishes validated display primaries to Wayland clients. This works in both blend spaces. The compositor applies a final gamut limit only with linear blending.
+
+`hdr_details.fullscreen_hdr_input` describes the HDR surface selected in the active fullscreen window when it contributed to the last submitted PQ frame. It can come from a subsurface.
+The fields `transfer`, `primaries`, `reference_luminance` and `peak_luminance` describe the input to niri after any player processing. Luminances are in cd/m². A null peak means no peak was used for tone mapping.
+`tone_mapping` reports whether the compositor's color transform calls for tone mapping after adjusting for reference white. It says nothing about tone mapping inside the player or display.
+Windowed playback, a locked session or an always-on HDR desktop without a fullscreen HDR surface can all leave this object absent. See [Checking Dolby Vision playback](./Development:-Developing-niri.md#checking-dolby-vision-playback).
 
 Older JSON clients can ignore the new fields. When reading older replies, treat missing fields or a missing `hdr_details` object as unknown, not `false`.
 

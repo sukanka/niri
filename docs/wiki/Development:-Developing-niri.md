@@ -74,6 +74,37 @@ The probe accepts MP4, MOV, MKV, TS and HEVC files. For offline checks, pass `--
 It reports the declared profile, base layer (BL), enhancement layer (EL) and RPU flags, color tags and sampled frame metadata.
 It samples up to 32 frames per video stream by default. `--frames` accepts 0 to 256. A short sample can miss metadata.
 
+#### Comparing mpv with niri
+
+In mpv's statistics, **Video** can show color tags after video filters (`video-out-params`). The probe compares these with `video-params` and shows both if they differ.
+**Display** describes the player's render target (`video-target-params`).
+A Dolby Vision input can produce an RGB target with BT.2020 primaries and PQ transfer. The HDMI Dolby Vision InfoFrame is set separately by niri.
+With `hdr mode="on"`, starting the video may leave the monitor's existing LLDV indicator unchanged.
+
+For a live comparison, start a known clip fullscreen on the LLDV output. Using `target` from startup lets mpv adapt to the display's advertised capabilities from the first frame.
+The example uses mpv 0.42. Check `mpv --list-options` for `target-colorspace-hint-mode` if you use an older build.
+Keep the IPC socket in a private directory because anyone who can access it can control the player.
+
+```sh
+mpv --fullscreen --vo=gpu-next --target-colorspace-hint=yes \
+    --target-colorspace-hint-mode=target \
+    --input-ipc-server="$XDG_RUNTIME_DIR/niri-dv.sock" clip.mkv
+```
+
+While it plays, run this in another terminal or over SSH in the same session, keeping the player fullscreen and active on its output.
+
+```sh
+niri msg --json render-status | python3 resources/dovi_probe.py \
+    --mpv-socket "$XDG_RUNTIME_DIR/niri-dv.sock" --render-status -
+```
+
+The probe reads the selected track's Dolby Vision profile and level, color parameters, hint mode and display names. The media path is optional with `--mpv-socket`.
+A declared profile identifies the track. A `dolbyvision` input matrix describes mpv's current handling of the frames. Other matrices alone cannot establish how the player handled the RPU.
+For a single matching `display-names` entry, the probe shows that niri output. If the name is unavailable, differs from niri's connector name or spans multiple outputs, it shows all outputs separately.
+On the player's output, compare the PQ target with **Fullscreen Wayland input** and look for the committed `ll-dv` signal.
+If the player reports an SDR target, check the player settings and Wayland color management even if the monitor shows a Dolby Vision badge.
+A lower input peak can be intentional. For example, an input peak of 391 cd/m² at a reference white of 203 cd/m² becomes about 578 cd/m² at an output white of 300 cd/m². Niri can then skip further tone mapping.
+
 Check the player logs to see whether the player applied the RPU metadata and which color description it sent to Wayland.
 Profile 5 requires Dolby Vision color processing. Profile 8.1 has an HDR10-compatible base layer that can play without RPU processing.
 

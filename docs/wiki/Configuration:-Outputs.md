@@ -440,12 +440,13 @@ Changing only `signal` preserves the Wayland output and its layer surfaces.
 After a rejection, niri retries the explicit request when the display mode, `hdr` or `max-bpc` changes or the output is recreated.
 Temporary failures such as a busy DRM device or a VT switch defer the current attempt.
 
-When LLDV and [linear blending](#linear-blending) are both active, niri uses the Dolby Vision EDID primaries and the target peak to limit the gamut just before PQ encoding.
-It leaves colors inside the target unchanged and moves colors outside it toward gray at the same luminance. The output stays in BT.2020.
+Once an LLDV frame is committed, niri advertises the display's Dolby Vision target primaries to Wayland clients in both PQ and [linear blending](#linear-blending) modes.
+A player can then map colors to the display's gamut inside the BT.2020 container.
+Switching to HDR10 or SDR clears this target. Missing or invalid primaries, including a gamut that excludes the D65 white point, leave LLDV available without a custom gamut.
 
-Niri skips this step if the primaries are missing, invalid or don't enclose the D65 white point. This alone doesn't disable LLDV.
-Niri advertises the target primaries to Wayland clients only after committing a frame that uses them.
-Switching to HDR10 or PQ blending clears the Dolby Vision target primaries and forces a redraw even if the peak stays the same.
+With linear blending, niri also limits the composited scene to that gamut and peak just before PQ encoding.
+It leaves colors inside the target unchanged and moves colors outside it toward gray at the same luminance.
+PQ blending skips this final step.
 
 The player must decode the video, apply any Dolby Vision processing and describe the resulting pixels to niri.
 Niri neither processes nor forwards RPU metadata and doesn't decode enhancement layers.
@@ -475,8 +476,13 @@ Compare **Requested HDR signal** with **Committed HDR signal**. For example, a r
 Check **HDR fallback** for the reason when available. In `auto` mode, SDR is expected until a fullscreen window supplies HDR content.
 
 For the [HDMI example](#low-latency-dolby-vision), check that the committed signal is **LLDV (experimental)** and both GPU linear blending lines say **yes**.
-This confirms linear composition, not whether the EDID primaries are valid.
+**Dolby Vision target gamut advertised** reports whether valid EDID primaries are available to clients.
 **Committed HDMI request** shows the requested RGB format and depth or `automatic` if niri left both to the driver.
+**HDMI link fallback** explains a rejected explicit request when the signal stayed in LLDV.
+
+In mpv, **Display** can show RGB with BT.2020 and PQ while niri is sending LLDV signalling.
+Check **Video** for the player input and **Fullscreen Wayland HDR input** for the color description received by niri.
+With `mode="on"`, the desktop can already be in LLDV before playback starts.
 
 In JSON, `hdr_enabled` reports the current DRM state. `hdr_signal` is `hdr10` or `ll-dv` and is omitted for SDR or an unknown signal.
 When available, `hdr_details` includes the following fields.
@@ -491,6 +497,9 @@ When available, `hdr_details` includes the following fields.
 | `edid_peak_luminance`, `dolby_vision_peak_luminance` | The peaks advertised by the two EDID blocks                   |
 | `hdmi_requested_format`, `hdmi_requested_bpc`        | The exact HDMI request accepted by DRM                        |
 | `hdmi_link_mode`                                     | `explicit` or `automatic` for a committed LLDV signal         |
+| `hdmi_link_fallback_reason`                          | Why an explicit request led to automatic LLDV                 |
+| `dolby_vision_gamut_advertised`                      | Whether clients receive the validated DV target gamut         |
+| `fullscreen_hdr_input`                               | Fullscreen input color tags and compositor tone mapping       |
 
 In `automatic` mode, `hdmi_requested_format` and `hdmi_requested_bpc` are `null`.
 The actual HDMI wire format and bit depth remain unknown in both modes. See [Rendering Status](./IPC.md#rendering-status) for per-frame diagnostics.
