@@ -403,6 +403,58 @@ fn preferred_target_follows_committed_dolby_vision_and_hdr10_fallback() {
 }
 
 #[test]
+fn ll_dv_gamut_follows_committed_frames_at_the_same_peak() {
+    use smithay::wayland::color::management::{Chromaticities, Primaries as ServerPrimaries};
+
+    let mut f = fixture_with_hdr_mode_on();
+    let signal = HdrSignal::LowLatencyDolbyVision;
+    f.niri().config.borrow_mut().outputs.0[0].hdr = Some(Hdr {
+        mode: HdrMode::On,
+        signal,
+        linear_blending: true,
+        ..Default::default()
+    });
+    let output = f.niri_output(1);
+    let id = f.add_client();
+    let surface = fullscreen_window(&mut f, id);
+    let bt2020 = Chromaticities::from_named(ServerPrimaries::Bt2020);
+    let target = crate::render_helpers::linear::tests::dv_target();
+    let mut linear = hdr_frame(&mut f, signal, (100, 800, 600));
+    linear.linear_blending = true;
+    linear.description.mastering_primaries = Some(target);
+    // Keep the stale target in both inputs to exercise the publication gate.
+    let fast = FrameColor {
+        linear_blending: false,
+        ..linear
+    };
+    let fallback = FrameColor {
+        signal: Some(HdrSignal::Hdr10),
+        ..linear
+    };
+    OutputColorState::set_committed_frame(&output, fast);
+    f.client(id).probe_surface_preferred(&surface);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_target_primaries, Some(bt2020));
+    for (frame, expected) in [
+        (linear, target),
+        (fallback, bt2020),
+        (linear, target),
+        (fast, bt2020),
+    ] {
+        let before = f.client(id).state.preferred_changed.len();
+        OutputColorState::set_committed_frame(&output, frame);
+        f.client(id).probe_output_color_management();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_primaries, Some(Primaries::Bt2020));
+        assert_eq!(f.client(id).state.info_target_primaries, Some(expected));
+        assert_eq!(f.client(id).state.preferred_changed.len(), before + 1);
+        f.client(id).requery_preferred();
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_primaries, Some(expected));
+    }
+}
+
+#[test]
 fn stale_commit_does_not_mask_preference_changes() {
     let mut f = fixture_with_hdr_mode_on();
     let output = f.niri_output(1);

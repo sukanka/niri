@@ -9,10 +9,32 @@
 //! Bradford chromatic adaptation between differing white points, and the inverse for the
 //! target space.
 
-use smithay::wayland::color::management::Chromaticities;
+use smithay::wayland::color::management::{Chromaticities, Primaries};
 
 /// A row-major 3x3 matrix.
 pub type Mat3 = [f64; 9];
+
+/// Pack a row-major matrix for GLES and Vulkan mat3 uniforms.
+pub(super) fn column_major(m: Mat3) -> [f32; 9] {
+    std::array::from_fn(|i| m[i % 3 * 3 + i / 3] as f32)
+}
+
+/// Quantize EDID xy once so the encoder and Wayland describe exactly the same D65 target.
+pub(crate) fn target_primaries(rgb: [[f64; 2]; 3]) -> Option<Chromaticities> {
+    if !rgb.iter().all(|&[x, y]| x > 0. && y > 0. && x + y <= 1.) {
+        return None;
+    }
+    let [red, green, blue] = rgb.map(|[x, y]| ((x * 1e6).round() as i32, (y * 1e6).round() as i32));
+    let target = Chromaticities {
+        red,
+        green,
+        blue,
+        white: Chromaticities::from_named(Primaries::Bt2020).white,
+    };
+    // Each primary must contribute positive luminance to D65.
+    let xyz = rgb_to_xyz(&target)?;
+    xyz[3..6].iter().all(|&y| y > 0.).then_some(target)
+}
 
 /// The identity matrix.
 pub const IDENTITY: Mat3 = [
@@ -154,8 +176,6 @@ pub fn gamut_matrix(src: &Chromaticities, dst: &Chromaticities) -> Option<Mat3> 
 
 #[cfg(test)]
 mod tests {
-    use smithay::wayland::color::management::Primaries;
-
     use super::*;
 
     fn chroma(p: Primaries) -> Chromaticities {

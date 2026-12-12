@@ -171,7 +171,11 @@ impl OutputColorState {
     }
 
     /// Do not call this for a staged state or a successful TEST_ONLY request.
-    pub(crate) fn set_committed_frame(output: &Output, frame: FrameColor) {
+    pub(crate) fn set_committed_frame(output: &Output, mut frame: FrameColor) {
+        // Publish a display gamut only when the accepted frame used the final linear pass.
+        if !frame.linear_blending || frame.signal != Some(HdrSignal::LowLatencyDolbyVision) {
+            frame.description.mastering_primaries = None;
+        }
         output
             .user_data()
             .insert_if_missing_threadsafe(|| Self(Mutex::new(frame)));

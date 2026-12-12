@@ -110,6 +110,7 @@ pub struct State {
     /// Named transfer function / primaries from the latest image description info exchange.
     pub info_tf: Option<TransferFunction>,
     pub info_primaries: Option<Primaries>,
+    pub info_target_primaries: Option<smithay::wayland::color::management::Chromaticities>,
     /// Last received luminances info event as (min ×10000, max, reference white).
     pub info_luminances: Option<(u32, u32, u32)>,
     /// Last received target_luminance info event as (min ×10000, max).
@@ -268,6 +269,7 @@ impl Client {
             ready_identities: Vec::new(),
             info_tf: None,
             info_primaries: None,
+            info_target_primaries: None,
             info_luminances: None,
             info_target_luminance: None,
             info_target_max_cll: None,
@@ -315,6 +317,7 @@ impl Client {
         // Optional events from a previous probe must not mask missing fields in this one.
         self.state.info_tf = None;
         self.state.info_primaries = None;
+        self.state.info_target_primaries = None;
         self.state.info_luminances = None;
         self.state.info_target_luminance = None;
         self.state.info_target_max_cll = None;
@@ -1454,6 +1457,24 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for State {
                 reference_lum,
             } => {
                 state.info_luminances = Some((min_lum, max_lum, reference_lum));
+            }
+            wp_image_description_info_v1::Event::TargetPrimaries {
+                r_x,
+                r_y,
+                g_x,
+                g_y,
+                b_x,
+                b_y,
+                w_x,
+                w_y,
+            } => {
+                state.info_target_primaries =
+                    Some(smithay::wayland::color::management::Chromaticities {
+                        red: (r_x, r_y),
+                        green: (g_x, g_y),
+                        blue: (b_x, b_y),
+                        white: (w_x, w_y),
+                    });
             }
             wp_image_description_info_v1::Event::TargetLuminance { min_lum, max_lum } => {
                 state.info_target_luminance = Some((min_lum, max_lum));

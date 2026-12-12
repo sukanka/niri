@@ -98,7 +98,7 @@ fn reference(
     (encoded, scene)
 }
 
-fn read_half(pixel: &[u8]) -> DVec3 {
+pub(super) fn read_half(pixel: &[u8]) -> DVec3 {
     DVec3::from_array([0, 2, 4].map(|i| {
         let bits = u16::from_ne_bytes([pixel[i], pixel[i + 1]]);
         let exponent = i32::from((bits >> 10) & 31);
@@ -275,7 +275,7 @@ fn check_surface<R: NiriRenderer>(
         None,
     ] {
         for linear in [false, true] {
-            composition.prepare(renderer, size, blend, linear);
+            composition.prepare(renderer, size, blend, linear, None);
             assert_eq!(composition.linear(), blend.is_some() && linear);
             let (pixels, _) = draw(renderer, &mut composition, &mut tracker, &mut output, &live);
             let scene = composition.linear.as_ref().map(|target| {
@@ -293,6 +293,14 @@ fn check_surface<R: NiriRenderer>(
                     .map(|px| read_half(px) * 100.)
                     .collect::<Vec<_>>()
             });
+            // A second content tone map in the final pass would darken this
+            // already mapped highlight ramp, even though all samples are neutral.
+            if linear && blend == HDR && primaries == Primaries::Bt2020 && max_cll.is_some() {
+                composition.prepare(renderer, size, blend, true, Some(dv_target()));
+                let (limited, _) =
+                    draw(renderer, &mut composition, &mut tracker, &mut output, &live);
+                assert_eq!(&limited[..6], &pixels[..6]);
+            }
             let clipped = draw_clipped(renderer, &live[0], composition.color);
             let label =
                 format!("{tf:?} {primaries:?} MaxCLL={max_cll:?} {blend:?} linear={linear}");

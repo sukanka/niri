@@ -694,12 +694,6 @@ impl FrameBlendState {
 
         let use_gamut = gamut.is_some();
         let m = gamut.flatten().unwrap_or(colorimetry::IDENTITY);
-        let mut column_major = [0f32; 9];
-        for row in 0..3 {
-            for col in 0..3 {
-                column_major[col * 3 + row] = m[row * 3 + col] as f32;
-            }
-        }
 
         let (tm, tm_v, tm_ref_scale, tm_out_scale) = Self::tonemap_values(
             tonemap,
@@ -721,7 +715,7 @@ impl FrameBlendState {
             hdr_to_sdr: if hdr_to_sdr { 1.0 } else { 0.0 },
             pq_gamut: if pq_gamut { 1.0 } else { 0.0 },
             use_gamut: if use_gamut { 1.0 } else { 0.0 },
-            gamut: column_major,
+            gamut: colorimetry::column_major(m),
             tonemap: tm,
             tm_v,
             tm_ref_scale,

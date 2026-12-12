@@ -22,6 +22,74 @@ fn nits(pq: f64) -> f64 {
     10000. * ((p - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * p)).powf(16384. / 2610.)
 }
 
+pub(crate) fn dv_target() -> Chromaticities {
+    use smithay_drm_extras::display_info::DolbyVisionCapabilities;
+
+    // Synthetic CTA extension with one V2 low-latency RGB block.
+    let mut edid = [0u8; 256];
+    edid[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+    edid[126] = 1;
+    edid[128..144].copy_from_slice(&[
+        2, 3, 16, 0, 0xeb, 1, 0x46, 0xd0, 0, 0x40, 0x08, 0x65, 0x91, 0x52, 0x56, 0x8f,
+    ]);
+    for block in edid.chunks_exact_mut(128) {
+        block[127] = block.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte));
+    }
+    let dv = DolbyVisionCapabilities::from_edid(&edid).unwrap();
+    colorimetry::target_primaries(dv.primaries).unwrap()
+}
+
+// Linear BT.2020, five nits per code. The last two highlights have a channel
+// above the 800 nit target but their luminance still fits.
+// Each row gives the input, plain PQ10 and protected PQ10 from an independent
+// D65 XYZ calculation intersecting the constant-Y ray with the target RGB planes.
+const PATCHES: [([u8; 4], [u32; 3], [u32; 3]); 10] = [
+    ([0, 0, 0, 255], [0; 3], [0; 3]),
+    ([80, 80, 80, 255], [668; 3], [668; 3]),
+    ([160, 160, 160, 255], [744; 3], [744; 3]),
+    ([80, 60, 40, 255], [668, 636, 592], [668, 636, 592]),
+    ([80, 0, 0, 255], [668, 0, 0], [648, 377, 377]),
+    ([0, 80, 0, 255], [0, 668, 0], [517, 654, 517]),
+    ([0, 0, 80, 255], [0, 0, 668], [321, 321, 598]),
+    ([200, 200, 200, 255], [769; 3], [769; 3]),
+    ([200, 100, 100, 255], [769, 692, 692], [735, 711, 711]),
+    ([0, 200, 0, 255], [0, 769, 0], [686, 741, 686]),
+];
+
+pub(crate) fn gamut_patches<R: NiriRenderer>(
+    renderer: &mut R,
+) -> TextureRenderElement<R::NiriTextureId> {
+    let texture = TextureBuffer::from_memory(
+        renderer,
+        bytemuck::cast_slice(&PATCHES.map(|(input, ..)| input)),
+        Fourcc::Abgr8888,
+        (PATCHES.len() as i32, 1),
+        false,
+        1.,
+        Transform::Normal,
+        vec![],
+    )
+    .unwrap()
+    .with_content_color(ContentColor::Linear {
+        gamut: ContentGamut::Bt2020,
+        max_lum: 1275,
+        ref_lum: 203,
+    });
+    TextureRenderElement::from_texture_buffer(texture, (0., 0.), 1., None, None, Kind::Unspecified)
+}
+
+pub(crate) fn check_gamut_pixels(pixels: &[u32], limited: bool) {
+    assert_eq!(pixels.len(), PATCHES.len());
+    for (i, (&pixel, (_, plain, protected))) in pixels.iter().zip(PATCHES).enumerate() {
+        let rgb = if limited { protected } else { plain };
+        let actual = [0, 10, 20].map(|shift| (pixel >> shift) & 1023u32);
+        assert!(
+            actual.into_iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 1),
+            "patch {i} limited={limited} got {actual:?}, expected {rgb:?}"
+        );
+    }
+}
+
 pub(crate) fn half_pq<R: NiriRenderer>(renderer: &mut R) -> TextureRenderElement<R::NiriTextureId> {
     // Exact binary16 values for PQ 0.75 premultiplied by 0.5 alpha.
     let bytes = [0x3600u16, 0x3600, 0x3600, 0x3800]
@@ -143,7 +211,7 @@ fn check_pixels<R: NiriRenderer>(renderer: &mut R, backend: &str) {
         (HDR, true),
         (HDR, false),
     ] {
-        assert!(composition.prepare(renderer, size, blend, requested));
+        assert!(composition.prepare(renderer, size, blend, requested, None));
         let linear = blend.is_some() && requested;
         assert_eq!(composition.linear(), linear);
         let (pixels, damage) = draw(
@@ -206,6 +274,76 @@ fn check_pixels<R: NiriRenderer>(renderer: &mut R, backend: &str) {
     }
 }
 
+fn check_target_gamut<R: NiriRenderer>(renderer: &mut R) {
+    let target = dv_target();
+    let elements = [gamut_patches(renderer)];
+    let size = elements[0].geometry(1.0.into()).size;
+    let mut tracker = OutputDamageTracker::new(size, 1., Transform::Normal);
+    let mut output = renderer
+        .create_buffer(Fourcc::Abgr2101010, (size.w, 1).into())
+        .unwrap();
+    let mut composition = OutputComposition::default();
+    let blend = Some((203., 800.));
+    for (linear, primaries, changed) in [
+        (true, None, true),
+        (true, Some(target), true),
+        (true, Some(target), false),
+        (true, None, true),
+        (false, Some(target), true),
+    ] {
+        assert_eq!(
+            composition.prepare(renderer, size, blend, linear, primaries),
+            changed
+        );
+        let limited = linear && primaries.is_some();
+        assert_eq!(composition.target_primaries().is_some(), limited);
+        let (pixels, damage) = draw(
+            renderer,
+            &mut composition,
+            &mut tracker,
+            &mut output,
+            &elements,
+        );
+        assert_eq!(!damage.is_empty(), changed);
+        if changed {
+            assert_eq!(damage, [Rectangle::from_size(size)]);
+        }
+        check_gamut_pixels(&pixels, limited);
+        if limited && changed {
+            eprintln!(
+                "BT.2020 red 400 nit, limited PQ10 {:?}",
+                [0, 10, 20].map(|s| (pixels[4] >> s) & 1023u32)
+            );
+            // The FP16 scene must still contain the original saturated red.
+            let sample = &composition.linear.as_ref().unwrap().sample;
+            let mapping = renderer
+                .copy_texture(
+                    sample,
+                    Rectangle::new((4, 0).into(), (1, 1).into()),
+                    Fourcc::Abgr16161616f,
+                )
+                .unwrap();
+            let bytes = renderer.map_texture(&mapping).unwrap();
+            let red = hdr::read_half(bytes) * 100.;
+            assert!((red.x - 400.).abs() < 1. && red.y == 0. && red.z == 0.);
+        }
+    }
+}
+
+#[test]
+fn ll_dv_gamut_gles() {
+    if let Some(mut renderer) = gpu::gles_renderer() {
+        check_target_gamut(&mut renderer);
+    }
+}
+
+#[test]
+fn ll_dv_gamut_vulkan() {
+    if let Some(mut renderer) = gpu::vulkan_renderer() {
+        check_target_gamut(&mut renderer);
+    }
+}
+
 fn check_damage<R: NiriRenderer>(renderer: &mut R) {
     let size = (12, 9).into();
     let mut output = renderer
@@ -229,7 +367,7 @@ fn check_damage<R: NiriRenderer>(renderer: &mut R) {
             SolidColorRenderElement::from_buffer(patch, (2., 0.), 1., Kind::Unspecified)
         };
         let elements = [element(&patch)];
-        composition.prepare(renderer, size, HDR, false);
+        composition.prepare(renderer, size, HDR, false, None);
         let (reference, _) = draw(
             renderer,
             &mut composition,
@@ -237,7 +375,7 @@ fn check_damage<R: NiriRenderer>(renderer: &mut R) {
             &mut output,
             &elements,
         );
-        composition.prepare(renderer, size, HDR, true);
+        composition.prepare(renderer, size, HDR, true, None);
         assert!(composition.linear());
         let (actual, _) = draw(
             renderer,
@@ -247,7 +385,7 @@ fn check_damage<R: NiriRenderer>(renderer: &mut R) {
             &elements,
         );
         assert_eq!(actual, reference, "{transform:?}");
-        assert!(!composition.prepare(renderer, size, HDR, true));
+        assert!(!composition.prepare(renderer, size, HDR, true, None));
         let (idle, damage) = draw(
             renderer,
             &mut composition,
@@ -307,7 +445,7 @@ where
         0.,
     );
     for linear in [false, true, false, true] {
-        composition.prepare(renderer, size, HDR, linear);
+        composition.prepare(renderer, size, HDR, linear, None);
         assert_eq!(composition.linear(), linear);
         let mut fb = renderer.bind(&mut output).unwrap();
         let result = composition
@@ -393,7 +531,7 @@ fn single_pixel_wayland_pq_uses_the_surface_transfer_function() {
             (2, 2).into(),
         )
         .unwrap();
-    composition.prepare(&mut renderer, size, HDR, true);
+    composition.prepare(&mut renderer, size, HDR, true, None);
     let mut live = Vec::new();
     push_elements_from_surface_tree(
         &mut renderer,
@@ -438,6 +576,7 @@ fn fp16_probe_failure_keeps_pq_and_retries_after_resize() {
         reference_luminance: 203.,
         peak_luminance: 1000.,
         linear_blending: true,
+        target_primaries: Some(dv_target()),
     };
     composition.capture(
         &mut renderer,
@@ -445,6 +584,7 @@ fn fp16_probe_failure_keeps_pq_and_retries_after_resize() {
         hdr,
         |renderer, composition| {
             assert!(!composition.linear());
+            assert_eq!(composition.target_primaries(), None);
             assert_eq!(FrameColor::for_renderer(renderer).encoding, Encoding::Pq);
         },
     );
@@ -471,8 +611,15 @@ fn fp16_probe_failure_keeps_pq_and_retries_after_resize() {
         &elements,
     );
     assert!((nits((pixels[0] & 1023) as f64 / 1023.) - 203.).abs() < 1.);
-    composition.prepare(&mut renderer, (2, 2).into(), HDR, true);
+    composition.prepare(
+        &mut renderer,
+        (2, 2).into(),
+        HDR,
+        true,
+        hdr.target_primaries,
+    );
     assert!(composition.linear());
+    assert_eq!(composition.target_primaries(), hdr.target_primaries);
     composition.finish(&mut renderer);
 }
 
@@ -505,12 +652,17 @@ fn capture_rebuilds_in_pq_after_a_failed_linear_pass() {
         reference_luminance: 203.,
         peak_luminance: 1000.,
         linear_blending: true,
+        target_primaries: Some(dv_target()),
     };
     let mut attempts = Vec::new();
     let mut composition = OutputComposition::default();
     let sync = composition
         .capture(&mut renderer, size, hdr, |renderer, composition| {
             attempts.push(FrameColor::for_renderer(renderer).encoding);
+            assert_eq!(
+                composition.target_primaries().is_some(),
+                attempts.len() == 1
+            );
             let mut damage = if attempts.len() == 1 {
                 OutputDamageTracker::from_output(&inactive)
             } else {
@@ -623,8 +775,14 @@ fn linear_blending_cross_gpu() -> anyhow::Result<()> {
             Some((64., 64.).into()),
             Kind::Unspecified,
         )];
-        for linear in [false, true, false, true] {
-            composition.prepare(&mut renderer, (64, 64).into(), HDR, linear);
+        for (linear, primaries) in [
+            (false, None),
+            (true, None),
+            (true, Some(dv_target())),
+            (false, None),
+            (true, None),
+        ] {
+            composition.prepare(&mut renderer, (64, 64).into(), HDR, linear, primaries);
             assert_eq!(composition.linear(), linear);
             let res = composition.render(
                 &mut tracker,

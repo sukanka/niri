@@ -10,8 +10,10 @@ use smithay::backend::renderer::multigpu::MultiTexture;
 use smithay::backend::renderer::vulkan::ColorBlendParams;
 use smithay::backend::renderer::{Color32F, DebugFlags, ErasedContextId, Frame, Texture};
 use smithay::utils::{Physical, Rectangle, Size, Transform};
+use smithay::wayland::color::management::{Chromaticities, Primaries};
 
 use super::blend::{self, FrameBlendState};
+use super::colorimetry;
 use super::renderer::{create_intermediate, Encoding, FrameColor, NativeFrame, NiriRenderer};
 use super::shaders::Shaders;
 use crate::backend::tty_renderer::TtyOffscreen;
@@ -26,6 +28,7 @@ pub(crate) struct HdrCapture {
     pub reference_luminance: f64,
     pub peak_luminance: f64,
     pub linear_blending: bool,
+    pub target_primaries: Option<Chromaticities>,
 }
 
 #[derive(Debug)]
@@ -43,6 +46,8 @@ struct LinearTarget<T, S> {
     texture: T,
     sample: S,
     gles_program: Option<GlesTexProgram>,
+    target_primaries: Option<Chromaticities>,
+    encode: ColorBlendParams,
 }
 
 impl<T, S> Default for OutputComposition<T, S> {
@@ -61,6 +66,10 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         self.linear.is_some()
     }
 
+    pub fn target_primaries(&self) -> Option<Chromaticities> {
+        self.linear.as_ref()?.target_primaries
+    }
+
     /// Select the space before building the scene, since animation snapshots and
     /// background effects can already render here. Return whether to invalidate age.
     pub fn prepare<R: NiriRenderer<Offscreen = T, NiriTextureId = S>>(
@@ -69,6 +78,7 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         size: Size<i32, Physical>,
         blend: Option<(f64, f64)>,
         requested: bool,
+        target_primaries: Option<Chromaticities>,
     ) -> bool {
         let key = (requested && blend.is_some()).then(|| (renderer.context_id().erased(), size));
         let changed = self.key != key;
@@ -85,7 +95,11 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
             }
         }
         let color = FrameColor::output(blend, self.linear());
-        let changed = changed || self.color != color;
+        let previous = self.target_primaries();
+        if let Some(linear) = &mut self.linear {
+            linear.set_target(target_primaries, color.max_luminance);
+        }
+        let changed = changed || self.color != color || previous != self.target_primaries();
         self.invalidate |= changed;
         self.color = color;
         blend::set_color(renderer, color);
@@ -135,11 +149,17 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
         mut draw: impl FnMut(&mut R, &mut Self) -> V,
     ) -> V {
         let blend = Some((hdr.reference_luminance, hdr.peak_luminance));
-        self.prepare(renderer, size, blend, hdr.linear_blending);
+        self.prepare(
+            renderer,
+            size,
+            blend,
+            hdr.linear_blending,
+            hdr.target_primaries,
+        );
         let linear = self.linear();
         let mut result = draw(renderer, self);
         if linear && !self.linear() {
-            self.prepare(renderer, size, blend, hdr.linear_blending);
+            self.prepare(renderer, size, blend, hdr.linear_blending, None);
             result = draw(renderer, self);
         }
         self.finish(renderer);
@@ -152,6 +172,23 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
 }
 
 impl<T: Texture, S: Texture> LinearTarget<T, S> {
+    // The display matrix belongs only to the final encode. Snapshots and effects
+    // still sample the unmodified linear BT.2020 scene.
+    fn set_target(&mut self, primaries: Option<Chromaticities>, peak: f32) {
+        if self.target_primaries != primaries {
+            let bt2020 = Chromaticities::from_named(Primaries::Bt2020);
+            let matrix = primaries.and_then(|p| colorimetry::gamut_matrix(&bt2020, &p));
+            self.target_primaries = matrix.and(primaries);
+            self.encode.use_gamut = if matrix.is_some() { 1. } else { 0. };
+            self.encode.gamut = matrix.map(colorimetry::column_major).unwrap_or_default();
+        }
+        self.encode.tm_out_scale = if self.target_primaries.is_some() {
+            peak / 10000.
+        } else {
+            0.
+        };
+    }
+
     fn new<R: NiriRenderer<Offscreen = T, NiriTextureId = S>>(
         renderer: &mut R,
         size: Size<i32, Physical>,
@@ -178,6 +215,11 @@ impl<T: Texture, S: Texture> LinearTarget<T, S> {
             texture,
             sample,
             gles_program,
+            target_primaries: None,
+            encode: ColorBlendParams {
+                encode_pq: 1.,
+                ..Default::default()
+            },
         })
     }
 
@@ -202,10 +244,7 @@ impl<T: Texture, S: Texture> LinearTarget<T, S> {
             let encoded = (|| {
                 let mut frame = renderer.render(target, size, transform.invert())?;
                 frame.wait(&result.sync)?;
-                let params = ColorBlendParams {
-                    encode_pq: 1.,
-                    ..Default::default()
-                };
+                let params = self.encode;
                 match R::native_frame(&mut frame) {
                     NativeFrame::Gles(gles) => gles.override_default_tex_program(
                         self.gles_program.clone().expect("validated GLES encoder"),

@@ -89,6 +89,7 @@ use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::blend::{self, DEFAULT_REFERENCE_LUMINANCE};
+use crate::render_helpers::colorimetry::target_primaries;
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::linear::TtyComposition;
 use crate::render_helpers::renderer::{AsGlesRenderer, AsVulkanRenderer};
@@ -418,6 +419,8 @@ struct Surface {
     hdr_supported: bool,
     /// Keep the DV target separate from the static HDR10 EDID, including during fallback.
     dolby_vision: Option<DolbyVisionCapabilities>,
+    /// Validated D65 display target, used only for a staged linear LLDV frame.
+    ll_dv_primaries: Option<Chromaticities>,
     /// Explicit RGB link depth for LLDV on this connector and compositor format.
     ll_dv_bpc: Option<u32>,
     /// Stop retrying a rejected LLDV state until output configuration changes or recreation.
@@ -2113,6 +2116,7 @@ impl Tty {
             connector: connector.handle(),
             hdr_supported,
             dolby_vision,
+            ll_dv_primaries: dolby_vision.and_then(|dv| target_primaries(dv.primaries)),
             ll_dv_bpc,
             ll_dv_rejected,
             vsif_recovery_supported,
@@ -2829,6 +2833,7 @@ impl Tty {
             output.current_mode().unwrap().size,
             blend,
             linear_requested,
+            surface.ll_dv_primaries.filter(|_| blend_ll_dv),
         );
         let linear = surface.composition.linear();
         if surface.last_blend != Some(blend) || changed {
@@ -3067,19 +3072,21 @@ impl Tty {
                 if !res.is_empty {
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);
+                    let mut description = niri.output_description_for_frame(
+                        output,
+                        blend_hdr,
+                        Some((
+                            edid_hdr.min_luminance,
+                            edid_hdr.max_luminance,
+                            edid_hdr.max_frame_avg_luminance,
+                        )),
+                    );
+                    description.mastering_primaries = surface.composition.target_primaries();
                     let data = FrameData {
                         presentation_feedbacks,
                         target_presentation_time,
                         color_description: FrameColor {
-                            description: niri.output_description_for_frame(
-                                output,
-                                blend_hdr,
-                                Some((
-                                    edid_hdr.min_luminance,
-                                    edid_hdr.max_luminance,
-                                    edid_hdr.max_frame_avg_luminance,
-                                )),
-                            ),
+                            description,
                             signal: blend_hdr.then_some(if blend_ll_dv {
                                 HdrSignal::LowLatencyDolbyVision
                             } else {
@@ -5823,6 +5830,25 @@ mod tests {
             target_min_luminance: 0.0006,
             target_max_luminance: 578.3,
             primaries: [[0.6758, 0.3164], [0.2656, 0.6914], [0.1484, 0.0586]],
+        }
+    }
+
+    #[test]
+    fn ll_dv_gamut_requires_valid_primaries_and_d65_inside() {
+        let rgb = dv_v2().primaries;
+        let target = super::target_primaries(rgb).unwrap();
+        assert_eq!(target.red, (675_800, 316_400));
+        assert_eq!(target.white, (312_700, 329_000));
+        for red in [
+            [f64::NAN, 0.3],
+            [0.6, f64::INFINITY],
+            [-0.1, 0.3],
+            [0.6, 0.],
+            [0.8, 0.3],
+            rgb[1],
+            [0.25, 0.4],
+        ] {
+            assert_eq!(super::target_primaries([red, rgb[1], rgb[2]]), None);
         }
     }
 

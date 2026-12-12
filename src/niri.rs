@@ -2893,6 +2893,7 @@ impl Niri {
             frame.signal == Some(hdr.signal)
                 && frame.peak_override == hdr.peak_luminance.map(|v| v.0)
         }) {
+            preferred.mastering_primaries = frame.description.mastering_primaries;
             preferred.mastering_luminance = frame.description.mastering_luminance;
             preferred.max_cll = frame.description.max_cll;
             preferred.max_fall = frame.description.max_fall;
@@ -8410,6 +8411,7 @@ fn hdr_capture_blend(output: &Output) -> anyhow::Result<HdrCapture> {
         reference_luminance: reference,
         peak_luminance: peak,
         linear_blending: frame.linear_blending,
+        target_primaries: desc.mastering_primaries,
     })
 }
 
@@ -8534,7 +8536,9 @@ fn compose_screenshot(
 #[cfg(test)]
 mod hdr_screenshot_tests {
     use super::*;
-    use crate::render_helpers::linear::tests::{check_half_pq, half_pq};
+    use crate::render_helpers::linear::tests::{
+        check_gamut_pixels, check_half_pq, dv_target, gamut_patches, half_pq,
+    };
     use crate::tests::{gpu, Fixture};
 
     #[test]
@@ -8554,12 +8558,20 @@ mod hdr_screenshot_tests {
                 reference_luminance: 203.,
                 peak_luminance: 500.,
                 linear_blending: false,
+                target_primaries: None,
             }
         );
         let mut frame = OutputColorState::committed_frame(&output).unwrap();
         frame.linear_blending = true;
         OutputColorState::set_committed_frame(&output, frame);
         assert!(hdr_capture_blend(&output).unwrap().linear_blending);
+        frame.signal = Some(niri_config::output::HdrSignal::LowLatencyDolbyVision);
+        frame.description.mastering_primaries = Some(dv_target());
+        OutputColorState::set_committed_frame(&output, frame);
+        assert_eq!(
+            hdr_capture_blend(&output).unwrap().target_primaries,
+            Some(dv_target())
+        );
         desc.luminances = Some((0, 10000, 240));
         desc.mastering_luminance = Some((0, 800));
         desc.max_cll = Some(800);
@@ -8570,6 +8582,7 @@ mod hdr_screenshot_tests {
                 reference_luminance: 240.,
                 peak_luminance: 800.,
                 linear_blending: false,
+                target_primaries: None,
             }
         );
         desc.primaries.named = Some(CmPrimaries::Srgb);
@@ -8708,6 +8721,7 @@ mod hdr_screenshot_tests {
                 reference_luminance: 203.,
                 peak_luminance: 1000.,
                 linear_blending,
+                target_primaries: None,
             };
             let pixels =
                 render_hdr_screenshot(&mut renderer, (1, 1).into(), scale, hdr, |renderer| {
@@ -8741,6 +8755,7 @@ mod hdr_screenshot_tests {
             reference_luminance: 203.,
             peak_luminance: 800.,
             linear_blending: false,
+            target_primaries: None,
         };
         let pixels =
             render_hdr_screenshot(renderer, size, scale, hdr, |_| elements.clone().collect())
@@ -8751,6 +8766,22 @@ mod hdr_screenshot_tests {
             .map(|p| u32::from_le_bytes(p.try_into().unwrap()) & 1023)
             .collect();
         assert_eq!(codes, [594, 593, 592, 0]);
+
+        let patches = gamut_patches(renderer);
+        let limited = HdrCapture {
+            linear_blending: true,
+            target_primaries: Some(dv_target()),
+            ..hdr
+        };
+        let pixels = render_hdr_screenshot(
+            renderer,
+            patches.geometry(scale).size,
+            scale,
+            limited,
+            |_| vec![patches.clone()],
+        )
+        .unwrap();
+        check_gamut_pixels(bytemuck::cast_slice(&pixels), true);
 
         let pixel = half_pq(renderer);
         for linear_blending in [false, true] {
