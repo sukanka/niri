@@ -411,7 +411,7 @@ fn ll_dv_gamut_follows_committed_frames_at_the_same_peak() {
     f.niri().config.borrow_mut().outputs.0[0].hdr = Some(Hdr {
         mode: HdrMode::On,
         signal,
-        linear_blending: true,
+        linear_blending: false,
         ..Default::default()
     });
     let output = f.niri_output(1);
@@ -419,37 +419,43 @@ fn ll_dv_gamut_follows_committed_frames_at_the_same_peak() {
     let surface = fullscreen_window(&mut f, id);
     let bt2020 = Chromaticities::from_named(ServerPrimaries::Bt2020);
     let target = crate::render_helpers::linear::tests::dv_target();
-    let mut linear = hdr_frame(&mut f, signal, (100, 800, 600));
-    linear.linear_blending = true;
-    linear.description.mastering_primaries = Some(target);
-    // Keep the stale target in both inputs to exercise the publication gate.
-    let fast = FrameColor {
-        linear_blending: false,
-        ..linear
+    let no_target = hdr_frame(&mut f, signal, (100, 800, 600));
+    let mut fast = no_target;
+    fast.description.mastering_primaries = Some(target);
+    let linear = FrameColor {
+        linear_blending: true,
+        ..fast
     };
+    // Keep a stale DV target on the HDR10 fallback to exercise the publication gate.
     let fallback = FrameColor {
         signal: Some(HdrSignal::Hdr10),
         ..linear
     };
-    OutputColorState::set_committed_frame(&output, fast);
+    OutputColorState::set_committed(&output, ImageDescription::SRGB);
     f.client(id).probe_surface_preferred(&surface);
     f.double_roundtrip(id);
     assert_eq!(f.client(id).state.info_target_primaries, Some(bt2020));
-    for (frame, expected) in [
-        (linear, target),
-        (fallback, bt2020),
-        (linear, target),
-        (fast, bt2020),
+    // Switching blend space alone changes neither the display target nor the preference.
+    for (frame, expected, changes) in [
+        (fast, target, 1),
+        (linear, target, 0),
+        (fallback, bt2020, 1),
+        (linear, target, 1),
+        (fast, target, 0),
+        (no_target, bt2020, 1),
     ] {
         let before = f.client(id).state.preferred_changed.len();
         OutputColorState::set_committed_frame(&output, frame);
         f.client(id).probe_output_color_management();
         f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
         assert_eq!(f.client(id).state.info_primaries, Some(Primaries::Bt2020));
         assert_eq!(f.client(id).state.info_target_primaries, Some(expected));
-        assert_eq!(f.client(id).state.preferred_changed.len(), before + 1);
+        assert_eq!(f.client(id).state.preferred_changed.len(), before + changes);
         f.client(id).requery_preferred();
         f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::St2084Pq));
+        assert_eq!(f.client(id).state.info_primaries, Some(Primaries::Bt2020));
         assert_eq!(f.client(id).state.info_target_primaries, Some(expected));
     }
 }
@@ -507,6 +513,10 @@ fn stale_commit_does_not_mask_preference_changes() {
 
 #[test]
 fn delayed_commit_keeps_its_target_settings_across_a_new_frame() {
+    use smithay::wayland::color::management::{Chromaticities, Primaries as ServerPrimaries};
+
+    let bt2020 = Chromaticities::from_named(ServerPrimaries::Bt2020);
+    let dv_target = crate::render_helpers::linear::tests::dv_target();
     for signal in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
         let mut f = fixture_with_hdr_mode_on();
         let output = f.niri_output(1);
@@ -519,7 +529,8 @@ fn delayed_commit_keeps_its_target_settings_across_a_new_frame() {
         f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr.clone());
         let id = f.add_client();
         let surface = fullscreen_window(&mut f, id);
-        let queued = hdr_frame(&mut f, hdr.signal, (25, 1200, 600));
+        let mut queued = hdr_frame(&mut f, hdr.signal, (25, 1200, 600));
+        queued.description.mastering_primaries = Some(dv_target);
 
         // Reload either the signal or the peak, then prepare another frame before
         // the queued DV frame passes its real commit.
@@ -537,8 +548,10 @@ fn delayed_commit_keeps_its_target_settings_across_a_new_frame() {
         f.client(id).probe_output_color_management();
         f.double_roundtrip(id);
         assert_eq!(f.client(id).state.info_target_luminance, Some((25, 1200)));
+        assert_eq!(f.client(id).state.info_target_primaries, Some(dv_target));
         f.client(id).probe_surface_preferred(&surface);
         f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_primaries, Some(bt2020));
         assert_eq!(f.client(id).state.info_target_luminance, Some(preferred));
         assert_eq!(f.client(id).state.info_target_max_cll, Some(preferred.1));
         assert_eq!(

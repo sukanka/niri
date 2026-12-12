@@ -1206,6 +1206,13 @@ mod tests {
             source.blend.target_primaries,
             frame.description.mastering_primaries
         );
+        frame.linear_blending = false;
+        OutputColorState::set_committed_frame(&output, frame);
+        assert!(source.refresh(&state.niri, &target));
+        assert!(!source.blend.linear_blending);
+        assert_eq!(source.blend.target_primaries, None);
+
+        frame.linear_blending = true;
         frame.signal = Some(niri_config::output::HdrSignal::Hdr10);
         OutputColorState::set_committed_frame(&output, frame);
         assert!(source.refresh(&state.niri, &target));

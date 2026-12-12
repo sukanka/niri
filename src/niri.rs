@@ -8430,7 +8430,8 @@ fn hdr_capture_blend(output: &Output) -> anyhow::Result<HdrCapture> {
         reference_luminance: reference,
         peak_luminance: peak,
         linear_blending: frame.linear_blending,
-        target_primaries: desc.mastering_primaries,
+        // Capture reproduces the linear pass's gamut clamp, not just the advertised target.
+        target_primaries: desc.mastering_primaries.filter(|_| frame.linear_blending),
     })
 }
 
@@ -8591,6 +8592,16 @@ mod hdr_screenshot_tests {
             hdr_capture_blend(&output).unwrap().target_primaries,
             Some(dv_target())
         );
+        frame.linear_blending = false;
+        OutputColorState::set_committed_frame(&output, frame);
+        assert_eq!(
+            OutputColorState::committed(&output),
+            Some(frame.description)
+        );
+        let capture = hdr_capture_blend(&output).unwrap();
+        assert!(!capture.linear_blending);
+        assert_eq!(capture.target_primaries, None);
+
         desc.luminances = Some((0, 10000, 240));
         desc.mastering_luminance = Some((0, 800));
         desc.max_cll = Some(800);

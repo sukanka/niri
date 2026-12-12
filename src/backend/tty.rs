@@ -422,7 +422,7 @@ struct Surface {
     hdr_supported: bool,
     /// Keep the DV target separate from the static HDR10 EDID, including during fallback.
     dolby_vision: Option<DolbyVisionCapabilities>,
-    /// Validated D65 display target, used only for a staged linear LLDV frame.
+    /// Validated D65 display target for LLDV, independent of the blend space.
     ll_dv_primaries: Option<Chromaticities>,
     /// Explicit RGB link depth for LLDV on this connector and compositor format.
     ll_dv_bpc: Option<u32>,
@@ -2824,12 +2824,13 @@ impl Tty {
 
         // Prepare before building snapshots. Only the staged HDR signal may use
         // linear composition, and a failed FP16 probe must leave the fast path intact.
+        let display_primaries = surface.ll_dv_primaries.filter(|_| blend_ll_dv);
         let changed = surface.composition.prepare(
             &mut renderer,
             output.current_mode().unwrap().size,
             blend,
             linear_requested,
-            surface.ll_dv_primaries.filter(|_| blend_ll_dv),
+            display_primaries,
         );
         let linear = surface.composition.linear();
         if surface.last_blend != Some(blend) || changed {
@@ -3077,7 +3078,8 @@ impl Tty {
                             edid_hdr.max_frame_avg_luminance,
                         )),
                     );
-                    description.mastering_primaries = surface.composition.target_primaries();
+                    // Clients can target the display even when PQ blending skips the gamut clamp.
+                    description.mastering_primaries = display_primaries;
                     let data = FrameData {
                         presentation_feedbacks,
                         target_presentation_time,

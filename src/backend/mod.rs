@@ -172,8 +172,8 @@ impl OutputColorState {
 
     /// Do not call this for a staged state or a successful TEST_ONLY request.
     pub(crate) fn set_committed_frame(output: &Output, mut frame: FrameColor) {
-        // Publish a display gamut only when the accepted frame used the final linear pass.
-        if !frame.linear_blending || frame.signal != Some(HdrSignal::LowLatencyDolbyVision) {
+        // A player can use the display target even when the compositor blends in PQ.
+        if frame.signal != Some(HdrSignal::LowLatencyDolbyVision) {
             frame.description.mastering_primaries = None;
         }
         output
