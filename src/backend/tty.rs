@@ -467,8 +467,8 @@ struct Surface {
     pending_gamma_change: Option<Option<Vec<u16>>>,
     /// Whether the unsupported post-blend encode offload was already logged.
     post_blend_unsupported_logged: bool,
-    /// Monotonic time of a successful clear, until the first new page flip.
-    cleared_at: Option<Duration>,
+    /// A CRTC can still deliver a flip from a previous surface or a discarded queue.
+    flip_boundary: FlipBoundary,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -478,6 +478,22 @@ struct Surface {
     /// Plot name for the presentation misprediction plot.
     presentation_misprediction_plot_name: tracy_client::PlotName,
     sequence_delta_plot_name: tracy_client::PlotName,
+}
+
+struct FlipBoundary {
+    since: Duration,
+    cleared: bool,
+}
+
+impl FlipBoundary {
+    fn accept(&mut self, pending: bool, timestamp: Duration) -> bool {
+        // Some drivers have no monotonic timestamps. They still need a pending flip.
+        if !pending || (!timestamp.is_zero() && timestamp < self.since) {
+            return false;
+        }
+        self.cleared = false;
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -587,6 +603,32 @@ fn stage_vrr(
 }
 
 impl Surface {
+    /// Only after Smithay has confirmed the CRTC is disabled and discarded its queue.
+    fn reset_after_clear(&mut self, niri: &mut Niri, node: DrmNode, crtc: crtc::Handle) {
+        self.flip_boundary = FlipBoundary {
+            since: get_monotonic_time(),
+            cleared: true,
+        };
+        drop(self.vblank_frame.take());
+        if let Some((_, state)) = niri.output_state.iter_mut().find(|(output, _)| {
+            output
+                .user_data()
+                .get::<TtyOutputState>()
+                .is_some_and(|s| s.node == node && s.crtc == crtc)
+        }) {
+            state.reset_after_clear(&niri.event_loop);
+        }
+        self.hdr_vsif_recovery.device_reset();
+        self.color_retries.reset();
+        self.vrr_failure = None;
+        self.was_locked = None;
+        self.submission_retry.arm();
+        self.last_frame_status = None;
+        self.last_blend = None;
+        self.color_update_deferred = false;
+        self.retry_color_restore = false;
+    }
+
     fn retry_vrr(&self) -> bool {
         self.vrr_failure.is_some_and(|failure| {
             failure.can_retry(failure.enabled, self.compositor.pending_color_state())
@@ -1522,21 +1564,24 @@ impl Tty {
             }
 
             let device = self.devices.get_mut(&node).unwrap();
-            for surface in device.surfaces.values_mut() {
-                // We aren't force-clearing the CRTCs, so we need to make the surfaces read the
-                // updated state after a session resume. This also causes a full damage for the
-                // next redraw.
+            for (&crtc, surface) in &mut device.surfaces {
                 let previous = surface.compositor.current_color_state();
-                if let Err(err) = surface.compositor.reset_state() {
-                    warn!("error resetting DrmCompositor state: {err:?}");
+                let pending = surface.compositor.pending_frame().is_some();
+                match surface.compositor.reset_state() {
+                    Err(err) => warn!("error resetting DrmCompositor state: {err:?}"),
+                    // A disabled CRTC can't deliver the old page flip. Only abandon the
+                    // wait if Smithay discarded that frame during a successful reset.
+                    Ok(()) if pending && surface.compositor.pending_frame().is_none() => {
+                        surface.reset_after_clear(niri, node, crtc);
+                    }
+                    Ok(()) => {
+                        // A reprobe can lose an explicit HDMI request while retaining the
+                        // Dolby VSIF. Wait for our next submission before reporting its link.
+                        if surface.compositor.current_color_state() != previous {
+                            surface.last_frame_status = None;
+                        }
+                    }
                 }
-                // A reprobe can lose an explicit HDMI request while retaining the
-                // Dolby VSIF. Wait for our next submission before reporting its link.
-                if surface.compositor.current_color_state() != previous {
-                    surface.last_frame_status = None;
-                }
-                // reset_state() retains queued frames. Preserve the recovery phase so
-                // those frames keep their colour state when the session resumes.
                 surface.compositor.reset_buffers();
             }
         }
@@ -2245,12 +2290,12 @@ impl Tty {
 
         // Some buggy monitors replug upon powering off, so powering on here would prevent such
         // monitors from powering off. Therefore, we avoid unconditionally powering on.
-        let mut cleared_at = None;
+        let mut cleared = false;
         if !niri.monitors_active {
             if let Err(err) = compositor.clear() {
                 warn!("error clearing drm surface: {err:?}");
             } else {
-                cleared_at = Some(get_monotonic_time());
+                cleared = true;
             }
         }
 
@@ -2289,7 +2334,10 @@ impl Tty {
             gamma_props,
             pending_gamma_change: None,
             post_blend_unsupported_logged: false,
-            cleared_at,
+            flip_boundary: FlipBoundary {
+                since: get_monotonic_time(),
+                cleared,
+            },
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -2404,15 +2452,13 @@ impl Tty {
                 Duration::ZERO
             }
         };
-        // A flip discarded by clear() can still be in the DRM event queue, even after
-        // the first frame on wake has been submitted. Check the raw timestamp first.
-        if let Some(cleared_at) = surface.cleared_at {
-            if surface.compositor.pending_frame().is_none()
-                || (!presentation_time.is_zero() && presentation_time < cleared_at)
-            {
-                return None;
-            }
-            surface.cleared_at = None;
+        // Check the raw event before applying the zero-time debug override or updating
+        // the redraw and lock states of a replacement output on the same CRTC.
+        if !surface.flip_boundary.accept(
+            surface.compositor.pending_frame().is_some(),
+            presentation_time,
+        ) {
+            return None;
         }
 
         // Finish the Tracy frame, if any.
@@ -3715,7 +3761,7 @@ impl Tty {
             .and_then(|s| self.devices.get(&s.node)?.surfaces.get(&s.crtc))
             .is_some_and(|surface| {
                 // A second power-off can race the first page flip after wake.
-                surface.cleared_at.is_some() && surface.compositor.pending_frame().is_none()
+                surface.flip_boundary.cleared && surface.compositor.pending_frame().is_none()
             })
     }
 
@@ -3737,26 +3783,7 @@ impl Tty {
                 if let Err(err) = surface.compositor.clear() {
                     warn!("error clearing drm surface: {err:?}");
                 } else {
-                    surface.cleared_at = Some(get_monotonic_time());
-                    drop(surface.vblank_frame.take());
-                    if let Some((_, state)) = niri.output_state.iter_mut().find(|(output, _)| {
-                        output
-                            .user_data()
-                            .get::<TtyOutputState>()
-                            .is_some_and(|s| s.node == node && s.crtc == crtc)
-                    }) {
-                        state.reset_after_clear(&niri.event_loop);
-                    }
-
-                    surface.hdr_vsif_recovery.device_reset();
-                    surface.color_retries.reset();
-                    surface.vrr_failure = None;
-                    surface.was_locked = None;
-                    surface.submission_retry.arm();
-                    surface.last_frame_status = None;
-                    surface.last_blend = None;
-                    surface.color_update_deferred = false;
-                    surface.retry_color_restore = false;
+                    surface.reset_after_clear(niri, node, crtc);
                 }
             }
         }
@@ -6141,6 +6168,24 @@ mod tests {
         temporary_drm_access_error, wants_10bit_formats, ColorFrameFailure, EdidHdrInfo,
         FrameRenderStatus, LldvAttempt,
     };
+
+    #[test]
+    fn old_flips_cannot_complete_a_reused_crtc_or_clear_the_blanking_marker() {
+        use std::time::Duration;
+
+        let since = Duration::from_secs(20);
+        for cleared in [false, true] {
+            let mut boundary = super::FlipBoundary { since, cleared };
+            assert!(!boundary.accept(false, Duration::ZERO));
+            assert!(!boundary.accept(false, since));
+            assert!(!boundary.accept(true, since - Duration::from_micros(1)));
+            assert_eq!(boundary.cleared, cleared);
+            assert!(boundary.accept(true, since));
+            assert!(!boundary.cleared);
+            assert!(!boundary.accept(true, since - Duration::from_millis(1)));
+            assert!(boundary.accept(true, Duration::ZERO));
+        }
+    }
 
     #[test]
     fn cleared_output_can_wake_without_another_page_flip() {
