@@ -46,7 +46,8 @@ env RUN_SLOW_TESTS=1 PROPTEST_CASES=200000 PROPTEST_MAX_GLOBAL_REJECTS=200000 RU
 
 This catches what compiling a shader cannot: uniforms that were renamed, retyped or never bound. For the GLES renderer the tests additionally check every draw against the linked program, and fail if the shader uses a uniform the draw did not set — GL leaves such a uniform at its previous value instead of reporting an error.
 
-No GPU is needed. A software driver works just as well, since nothing checks pixel output:
+Some tests also read pixels back to check color conversions and HDR gradients across blend space changes.
+You can run them with a software driver.
 
 ```
 env LIBGL_ALWAYS_SOFTWARE=1 cargo test --lib shader_runtime
@@ -58,6 +59,29 @@ Without any usable driver, the tests print a message and pass. Set `NIRI_TEST_RE
 ```
 env NIRI_TEST_REQUIRE_GPU=1 cargo test --lib shader_runtime
 ```
+
+### Checking Dolby Vision playback
+
+Use `resources/dovi_probe.py` to inspect a local clip with `ffprobe` and optionally compare it with [niri's output status](./Configuration:-Outputs.md#checking-hdr-output).
+Run these commands from the repository root.
+
+```sh
+python3 resources/dovi_probe.py clip.mkv
+niri msg --json render-status | python3 resources/dovi_probe.py clip.mkv --render-status -
+```
+
+The probe accepts MP4, MOV, MKV, TS and HEVC files. For offline checks, pass `--ffprobe-json probe.json` and optionally `--render-status status.json`.
+It reports the declared profile, base layer (BL), enhancement layer (EL) and RPU flags, color tags and sampled frame metadata.
+It samples up to 32 frames per video stream by default. `--frames` accepts 0 to 256. A short sample can miss metadata.
+
+Check the player logs to see whether the player applied the RPU metadata and which color description it sent to Wayland.
+Profile 5 requires Dolby Vision color processing. Profile 8.1 has an HDR10-compatible base layer that can play without RPU processing.
+
+For **Profile 7**, the EL flag can't distinguish a minimal enhancement layer (MEL) from a full enhancement layer (FEL).
+Applying the RPU alone doesn't establish FEL reconstruction. Use a known FEL clip, verify that the player decodes and combines both layers, and compare the result with a reference.
+
+A Dolby Vision badge on the TV or a committed `ll-dv` request can't verify player processing.
+Measure the HDMI signal separately to confirm the wire format and bit depth.
 
 ### Visual Tests
 
