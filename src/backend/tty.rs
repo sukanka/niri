@@ -428,7 +428,7 @@ struct Surface {
     /// Explicit RGB link depth for LLDV on this connector and compositor format.
     ll_dv_bpc: Option<u32>,
     color_retries: ColorRetries,
-    /// A wake or VRR change on an otherwise idle output still needs a real flip.
+    /// Limit automatic redraws after consecutive render or submission failures.
     submission_retry: SubmissionRetry,
     /// VRR tests and submissions can fail independently for each requested link state.
     vrr_failure: Option<VrrFailure>,
@@ -3996,6 +3996,8 @@ impl Tty {
                     surface.color_config = color_config;
                     surface.vrr_failure = None;
                     surface.color_retries.reset();
+                    // Dither and blend-only changes need a flip even without a modeset.
+                    surface.submission_retry.arm();
                     surface.hdr_vsif_recovery.config_changed();
                 }
 
@@ -5085,22 +5087,19 @@ fn hdr_connector_color_state(
     }
 }
 
-/// Retry an idle output's first submission through the existing vblank timer. A driver
-/// may accept a VRR test while leaving commit_pending() false until the next flip.
-#[derive(Debug, Default)]
+const MAX_AUTOMATIC_RETRIES: u8 = 4;
+
+/// Only controls whether to schedule another redraw. New damage can always submit.
+#[derive(Debug)]
 struct SubmissionRetry(u8);
 
 impl SubmissionRetry {
     fn armed() -> Self {
-        Self(4)
+        Self(MAX_AUTOMATIC_RETRIES)
     }
 
     fn arm(&mut self) {
         *self = Self::armed();
-    }
-
-    fn submitted(&mut self) {
-        self.0 = 0;
     }
 
     fn retry(&mut self, err: &GbmFrameError) -> bool {
@@ -5280,7 +5279,8 @@ fn publish_committed_frame(output: &Output, surface: &mut Surface, clock: &mut F
     // Smithay can apply a VRR change to an already queued frame at submission.
     let vrr = surface.compositor.vrr_enabled();
     status.vrr_enabled = Some(vrr);
-    surface.submission_retry.submitted();
+    // Even the next ordinary frame can be the last update on an idle desktop.
+    surface.submission_retry.arm();
     surface.last_frame_status = Some(status);
     let changed = clock.vrr() != vrr;
     clock.set_vrr(vrr);
@@ -5681,6 +5681,7 @@ fn reconcile_connector_color_state(
                     retry.failed_color_state = None;
                 }
                 surface.hdr_vsif_recovery.staged(target);
+                surface.submission_retry.arm();
                 // A signal-only change can have identical blend luminances and no damage.
                 surface.last_blend = None;
                 info!(
@@ -6367,20 +6368,24 @@ mod tests {
     }
 
     #[test]
-    fn idle_submission_retries_are_bounded_and_stop_after_a_real_flip() {
-        let busy = super::GbmFrameError::NoFreeSlotsError;
-        let mut retry = super::SubmissionRetry::default();
-        assert!(!retry.retry(&busy));
-        retry.arm();
-        assert!(!retry.retry(&super::GbmFrameError::EmptyFrame));
-        for _ in 0..4 {
+    fn idle_submission_retries_resume_after_success_or_a_color_change() {
+        use super::{DrmError, GbmFrameError, SubmissionRetry};
+
+        let busy = GbmFrameError::Allocator(std::io::Error::from_raw_os_error(libc::EBUSY));
+        let mut retry = SubmissionRetry::armed();
+        for _ in 0..2 {
+            assert!(!retry.retry(&GbmFrameError::EmptyFrame));
+            assert!(!retry.retry(&GbmFrameError::DrmError(DrmError::NoPlane)));
             assert!(retry.retry(&busy));
+            assert!(retry.retry(&GbmFrameError::NoFreeSlotsError));
+            assert!(retry.retry_render());
+            assert!(retry.retry(&busy));
+            for _ in 0..10 {
+                assert!(!retry.retry(&busy));
+            }
+            // A real flip from new damage or a changed config starts a fresh budget.
+            retry.arm();
         }
-        assert!(!retry.retry(&busy));
-        retry.arm();
-        assert!(retry.retry(&busy));
-        retry.submitted();
-        assert!(!retry.retry(&busy));
     }
 
     #[test]
