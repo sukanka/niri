@@ -404,14 +404,31 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                 // Make sure some logic like workspace clean-up has a chance to run before doing
                 // actions.
                 state.niri.advance_animations();
+                // A player can recreate its surface between the windows query and this
+                // callback. Let it retry the new mapping instead of caching a false success.
+                if let niri_config::Action::SetWindowHdrContent { id, .. } = &action {
+                    if !state
+                        .niri
+                        .layout
+                        .windows()
+                        .any(|(_, w)| w.id().get() == *id)
+                    {
+                        let _ = tx.send_blocking(Err(
+                            "HDR content window is no longer mapped".to_owned()
+                        ));
+                        return;
+                    }
+                }
                 state.do_action(action, false);
-                let _ = tx.send_blocking(());
+                let _ = tx.send_blocking(Ok(()));
             });
 
             // Wait until the action has been processed before returning. This is important for a
             // few actions, for instance for DoScreenTransition this wait ensures that the screen
             // contents were sampled into the texture.
-            let _ = rx.recv().await;
+            rx.recv()
+                .await
+                .map_err(|_| "action handler disconnected".to_owned())??;
             Response::Handled
         }
         Request::Output { output, action } => {

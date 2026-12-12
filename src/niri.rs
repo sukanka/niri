@@ -15,7 +15,7 @@ use anyhow::{bail, ensure, Context};
 use calloop::futures::Scheduler;
 use calloop::ping::make_ping;
 use niri_config::debug::PreviewRender;
-use niri_config::output::{Hdr, HdrMode, MaxBpc, TearingMode};
+use niri_config::output::{Hdr, HdrMode, HdrSignal, MaxBpc, TearingMode};
 use niri_config::{
     Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
     WorkspaceReference, Xkb,
@@ -2638,6 +2638,13 @@ impl State {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct HdrSource {
+    pub surface: Option<(Id, ImageDescription)>,
+    /// Absent for fixed signals. Auto means no applicable player override.
+    pub hint: Option<niri_ipc::HdrContent>,
+}
+
 impl Niri {
     /// If `output` is showing a fullscreen window whose surface carries a visible HDR
     /// (PQ, HLG or extended linear) buffer, returns its description. The TTY
@@ -2651,12 +2658,46 @@ impl Niri {
         self.output_hdr_surface(output).map(|(_, desc)| desc)
     }
 
-    pub(crate) fn output_hdr_surface(&self, output: &Output) -> Option<(Id, ImageDescription)> {
-        let window = self.layout.monitor_for_output(output)?.active_window()?;
-        if !window.sizing_mode().is_fullscreen() {
-            return None;
-        }
+    fn fullscreen_window_on(&self, output: &Output) -> Option<&Mapped> {
+        self.layout
+            .monitor_for_output(output)?
+            .active_window()
+            .filter(|window| window.sizing_mode().is_fullscreen())
+    }
+
+    fn output_hdr_surface(&self, output: &Output) -> Option<(Id, ImageDescription)> {
+        let window = self.fullscreen_window_on(output)?;
         surface_tree_hdr_description(window.toplevel().wl_surface())
+    }
+
+    pub(crate) fn output_hdr_source(&self, output: &Output, hdr: &Hdr) -> HdrSource {
+        use niri_ipc::HdrContent;
+
+        if hdr.signal != HdrSignal::Auto {
+            return HdrSource {
+                surface: self.output_hdr_surface(output),
+                hint: None,
+            };
+        }
+        let window = self
+            .fullscreen_window_on(output)
+            .filter(|_| !self.is_locked());
+        let hint = window.map(Mapped::hdr_content).unwrap_or_default();
+        let surface = window.and_then(|w| surface_tree_hdr_description(w.toplevel().wl_surface()));
+        let pq = surface
+            .as_ref()
+            .is_some_and(|(_, desc)| desc.transfer == CmTransferFunction::St2084Pq);
+        // Hints cannot turn untagged pixels, HLG or an SDR layer into Dolby Vision.
+        let hint = match hint {
+            HdrContent::DolbyVision if !pq => HdrContent::Auto,
+            _ => hint,
+        };
+        // A player may have already converted an SDR source to the preferred PQ target.
+        let surface = surface.filter(|_| hdr.mode == HdrMode::On || hint != HdrContent::Sdr);
+        HdrSource {
+            surface,
+            hint: Some(hint),
+        }
     }
 
     /// Whether the current cursor image is plain sRGB SDR content, i.e. safe to place on the
@@ -2840,7 +2881,7 @@ impl Niri {
         match hdr.mode {
             HdrMode::On => Self::hdr_blend_description(&hdr, caps),
             HdrMode::Auto => {
-                if self.output_hdr_image_description(output).is_some() {
+                if self.output_hdr_source(output, &hdr).surface.is_some() {
                     Self::hdr_blend_description(&hdr, caps)
                 } else {
                     ImageDescription::SRGB
@@ -2881,17 +2922,22 @@ impl Niri {
         let Some((hdr, caps)) = self.output_hdr_config(output) else {
             return (ImageDescription::SRGB, None);
         };
+        let active = self
+            .fullscreen_window_on(output)
+            .filter(|_| hdr.signal != HdrSignal::Auto || !self.is_locked());
+        let hint = active
+            .filter(|_| hdr.signal == HdrSignal::Auto)
+            .map(Mapped::hdr_content)
+            .unwrap_or_default();
         let fullscreen = match hdr.mode {
             HdrMode::On => None,
             HdrMode::Auto => {
-                let Some(active) = self
-                    .layout
-                    .monitor_for_output(output)
-                    .and_then(|mon| mon.active_window())
-                    .filter(|window| window.sizing_mode().is_fullscreen())
-                else {
+                let Some(active) = active else {
                     return (ImageDescription::SRGB, None);
                 };
+                if hint == niri_ipc::HdrContent::Sdr {
+                    return (ImageDescription::SRGB, None);
+                }
                 Some(active.id().get())
             }
         };
@@ -2901,7 +2947,7 @@ impl Niri {
         // target can differ from the HDR10 EDID (e.g. low-latency Dolby Vision). Keep the
         // current reference white and ignore a stale target after a signal or peak change.
         if let Some(frame) = OutputColorState::committed_frame(output).filter(|frame| {
-            frame.signal == Some(hdr.signal)
+            frame.signal == Some(hdr.signal.for_content(hint))
                 && frame.peak_override == hdr.peak_luminance.map(|v| v.0)
         }) {
             preferred.mastering_primaries = frame.description.mastering_primaries;

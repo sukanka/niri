@@ -652,6 +652,19 @@ fn format_render_status(output: &OutputRenderStatus) -> String {
         if let Some(signal) = details.requested_signal {
             writeln!(text, "  Requested HDR signal: {}", signal_name(signal)).unwrap();
         }
+        if let Some(hint) = details.content_hint {
+            let hint = match hint {
+                niri_ipc::HdrContent::Auto => "no override",
+                niri_ipc::HdrContent::Sdr => "SDR",
+                niri_ipc::HdrContent::Hdr10 => "HDR10",
+                niri_ipc::HdrContent::DolbyVision => "Dolby Vision",
+            };
+            writeln!(
+                text,
+                "  Fullscreen player hint on last submitted frame: {hint}"
+            )
+            .unwrap();
+        }
         if let Some(reason) = &details.fallback_reason {
             writeln!(text, "  HDR fallback: {reason}").unwrap();
         }
@@ -1105,6 +1118,7 @@ mod tests {
             hdr_signal: Some(niri_ipc::OutputHdrSignal::LowLatencyDolbyVision),
             hdr_details: Some(niri_ipc::OutputHdrDetails {
                 requested_signal: Some(niri_ipc::OutputHdrSignal::LowLatencyDolbyVision),
+                content_hint: Some(niri_ipc::HdrContent::DolbyVision),
                 linear_blending_requested: Some(true),
                 linear_blending_active: Some(false),
                 framebuffer_format: "Xrgb2101010".to_owned(),
@@ -1143,6 +1157,7 @@ mod tests {
           HDR enabled: yes
           Committed HDR signal: LLDV (experimental)
           Requested HDR signal: LLDV (experimental)
+          Fullscreen player hint on last submitted frame: Dolby Vision
           GPU linear blending requested: yes
           GPU linear blending active on last submitted frame: no
           Composition framebuffer format: Xrgb2101010

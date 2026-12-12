@@ -353,6 +353,108 @@ fn hdr_frame(f: &mut Fixture, signal: HdrSignal, target: (u16, u16, u16)) -> Fra
 }
 
 #[test]
+fn player_hint_needs_an_opted_in_fullscreen_pq_surface() {
+    use niri_ipc::HdrContent;
+
+    for mode in [HdrMode::Auto, HdrMode::On] {
+        let mut f = fixture_with_hdr_mode(mode);
+        let hdr = Hdr {
+            mode,
+            signal: HdrSignal::Auto,
+            ..Default::default()
+        };
+        f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr.clone());
+        let output = f.niri_output(1);
+        let id = f.add_client();
+        let surface = fullscreen_window(&mut f, id);
+        let window_id = f
+            .niri()
+            .layout
+            .monitor_for_output(&output)
+            .unwrap()
+            .active_window()
+            .unwrap()
+            .id()
+            .get();
+        let hint = |f: &mut Fixture, content| {
+            f.niri_state().do_action(
+                niri_config::Action::SetWindowHdrContent {
+                    id: window_id,
+                    content,
+                },
+                false,
+            );
+        };
+        hint(&mut f, HdrContent::DolbyVision);
+        let source = f.niri().output_hdr_source(&output, &hdr);
+        assert_eq!(source.hint, Some(HdrContent::Auto));
+        assert!(source.surface.is_none());
+
+        let child = f.client(id).create_committed_subsurface(&surface);
+        f.roundtrip(id);
+        f.client(id).create_and_attach_hdr_description(
+            &child,
+            TransferFunction::St2084Pq,
+            Primaries::Bt2020,
+            RenderIntent::Perceptual,
+        );
+        f.roundtrip(id);
+        child.commit();
+        surface.commit();
+        f.double_roundtrip(id);
+        let source = f.niri().output_hdr_source(&output, &hdr);
+        assert_eq!(source.hint, Some(HdrContent::DolbyVision));
+        assert!(source.surface.is_some());
+        let mut dv = hdr_frame(&mut f, HdrSignal::LowLatencyDolbyVision, (6, 578, 315));
+        let primaries = crate::render_helpers::linear::tests::dv_target();
+        dv.description.mastering_primaries = Some(primaries);
+        OutputColorState::set_committed_frame(&output, dv);
+        f.client(id).probe_surface_preferred(&surface);
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_target_primaries, Some(primaries));
+        assert_eq!(f.client(id).state.info_target_luminance, Some((6, 578)));
+
+        for content in [HdrContent::Hdr10, HdrContent::Auto, HdrContent::Sdr] {
+            hint(&mut f, content);
+            let source = f.niri().output_hdr_source(&output, &hdr);
+            assert_eq!(source.hint, Some(content));
+            let stay_sdr = content == HdrContent::Sdr && mode == HdrMode::Auto;
+            assert_eq!(source.surface.is_none(), stay_sdr);
+            f.client(id).requery_preferred();
+            f.double_roundtrip(id);
+            assert_eq!(
+                f.client(id).state.info_tf,
+                Some(if stay_sdr {
+                    TransferFunction::Srgb
+                } else {
+                    TransferFunction::St2084Pq
+                })
+            );
+            assert_ne!(f.client(id).state.info_target_primaries, Some(primaries));
+        }
+        for signal in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
+            let fixed = Hdr {
+                signal,
+                ..hdr.clone()
+            };
+            let source = f.niri().output_hdr_source(&output, &fixed);
+            assert_eq!(source.hint, None);
+            assert!(source.surface.is_some());
+        }
+        hint(&mut f, HdrContent::DolbyVision);
+        let window = f.client(id).window(&surface);
+        window.unset_fullscreen();
+        window.commit();
+        f.double_roundtrip(id);
+        f.client(id).window(&surface).ack_last_and_commit();
+        f.double_roundtrip(id);
+        let source = f.niri().output_hdr_source(&output, &hdr);
+        assert!(source.surface.is_none());
+        assert_eq!(source.hint, Some(HdrContent::Auto));
+    }
+}
+
+#[test]
 fn preferred_target_follows_committed_dolby_vision_and_hdr10_fallback() {
     for mode in [HdrMode::On, HdrMode::Auto] {
         let mut f = fixture_with_hdr_mode(mode);
@@ -517,7 +619,11 @@ fn delayed_commit_keeps_its_target_settings_across_a_new_frame() {
 
     let bt2020 = Chromaticities::from_named(ServerPrimaries::Bt2020);
     let dv_target = crate::render_helpers::linear::tests::dv_target();
-    for signal in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
+    for signal in [
+        HdrSignal::Hdr10,
+        HdrSignal::Auto,
+        HdrSignal::LowLatencyDolbyVision,
+    ] {
         let mut f = fixture_with_hdr_mode_on();
         let output = f.niri_output(1);
         OutputColorState::set_committed(&output, ImageDescription::SRGB);
@@ -536,14 +642,18 @@ fn delayed_commit_keeps_its_target_settings_across_a_new_frame() {
         // the queued DV frame passes its real commit.
         hdr.signal = signal;
         let (target, preferred) = match signal {
-            HdrSignal::Hdr10 => ((100, 800, 600), (100, 800)),
+            HdrSignal::Hdr10 | HdrSignal::Auto => ((100, 800, 600), (100, 800)),
             HdrSignal::LowLatencyDolbyVision => {
                 hdr.peak_luminance = Some(FloatOrInt(450.));
                 ((25, 450, 450), (100, 450))
             }
         };
         f.niri().config.borrow_mut().outputs.0[0].hdr = Some(hdr);
-        let next = hdr_frame(&mut f, signal, target);
+        let next = hdr_frame(
+            &mut f,
+            signal.for_content(niri_ipc::HdrContent::Auto),
+            target,
+        );
         OutputColorState::set_committed_frame(&output, queued);
         f.client(id).probe_output_color_management();
         f.double_roundtrip(id);

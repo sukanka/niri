@@ -5,7 +5,7 @@ use knuffel::decode::Context;
 use knuffel::errors::DecodeError;
 use knuffel::traits::ErrorSpan;
 use knuffel::Decode;
-use niri_ipc::{ConfiguredMode, HSyncPolarity, Transform, VSyncPolarity};
+use niri_ipc::{ConfiguredMode, HSyncPolarity, HdrContent, Transform, VSyncPolarity};
 
 use crate::gestures::HotCorners;
 use crate::{Color, FloatOrInt, LayoutPart};
@@ -291,6 +291,19 @@ pub enum HdrSignal {
     /// Experimental low-latency Dolby Vision signalling with the existing PQ / BT.2020 renderer.
     /// This does not implement Dolby Vision RPU processing or enhancement-layer decoding.
     LowLatencyDolbyVision,
+    /// Use LLDV only for confirmed fullscreen PQ input with a Dolby Vision player hint.
+    Auto,
+}
+
+impl HdrSignal {
+    /// Resolve a validated player hint. An unhinted HDR surface uses HDR10.
+    pub fn for_content(self, content: HdrContent) -> Self {
+        match (self, content) {
+            (Self::Auto, HdrContent::DolbyVision) => Self::LowLatencyDolbyVision,
+            (Self::Auto, _) => Self::Hdr10,
+            _ => self,
+        }
+    }
 }
 
 impl std::str::FromStr for HdrSignal {
@@ -300,8 +313,9 @@ impl std::str::FromStr for HdrSignal {
         match s {
             "hdr10" => Ok(Self::Hdr10),
             "ll-dv" => Ok(Self::LowLatencyDolbyVision),
+            "auto" => Ok(Self::Auto),
             _ => Err(miette::miette!(
-                r#"invalid HDR signal, can be "hdr10" or "ll-dv""#
+                r#"invalid HDR signal, can be "hdr10", "ll-dv" or "auto""#
             )),
         }
     }
@@ -750,6 +764,31 @@ mod tests {
         .unwrap();
         assert!(config.outputs.0[0].hdr.as_ref().unwrap().dither);
         assert!(crate::Config::parse_mem(r#"output "DP-1" { hdr { dither "true"; }; }"#).is_err());
+    }
+
+    #[test]
+    fn automatic_hdr_signal_is_opt_in_and_independent_of_mode() {
+        let text = r#"output "HDMI-A-1" { hdr mode="on" { signal "auto"; }; }"#;
+        let config = crate::Config::parse_mem(text).unwrap();
+        let hdr = config.outputs.0[0].hdr.as_ref().unwrap();
+        assert_eq!(hdr.mode, HdrMode::On);
+        assert_eq!(hdr.signal, HdrSignal::Auto);
+        for hint in [
+            HdrContent::Auto,
+            HdrContent::Sdr,
+            HdrContent::Hdr10,
+            HdrContent::DolbyVision,
+        ] {
+            let expected = if hint == HdrContent::DolbyVision {
+                HdrSignal::LowLatencyDolbyVision
+            } else {
+                HdrSignal::Hdr10
+            };
+            assert_eq!(hdr.signal.for_content(hint), expected);
+            for fixed in [HdrSignal::Hdr10, HdrSignal::LowLatencyDolbyVision] {
+                assert_eq!(fixed.for_content(hint), fixed);
+            }
+        }
     }
 
     #[test]

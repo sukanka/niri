@@ -1425,9 +1425,13 @@ pub struct FullscreenHdrInput {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct OutputHdrDetails {
-    /// Signal requested by the configuration. See [`OutputRenderStatus::hdr_signal`] for
-    /// the committed signal.
+    /// HDR transport requested after resolving any player hint. See
+    /// [`OutputRenderStatus::hdr_signal`] for the committed signal.
     pub requested_signal: Option<OutputHdrSignal>,
+    /// Player hint applied to the last submitted frame with automatic signal selection.
+    /// `Auto` means no applicable override. Fixed signals and older replies omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hint: Option<HdrContent>,
     /// Whether the HDR configuration requests linear-light GPU blending.
     /// `None` when HDR is unconfigured or the backend does not report this setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]

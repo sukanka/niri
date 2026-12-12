@@ -510,6 +510,7 @@ struct FrameRenderStatus {
     vrr_enabled: Option<bool>,
     // Keep the input selected for this frame across delayed DRM submissions.
     fullscreen_hdr_input: Option<blend::ContentColor>,
+    content_hint: Option<niri_ipc::HdrContent>,
     // A fixed-size set avoids allocating diagnostic strings on the render path.
     scanout_failures: [bool; 5],
 }
@@ -548,6 +549,7 @@ impl FrameRenderStatus {
             presentation_mode: None,
             vrr_enabled: None,
             fullscreen_hdr_input,
+            content_hint: None,
             scanout_failures,
         }
     }
@@ -2618,6 +2620,7 @@ impl Tty {
                 HdrRenderStatus {
                     current: current_color_state,
                     fullscreen_hdr_input: last_frame.and_then(|frame| frame.fullscreen_hdr_input),
+                    content_hint: last_frame.and_then(|frame| frame.content_hint),
                     transition_pending: surface.compositor.queued_frame().is_some()
                         || last_frame.and_then(|frame| frame.vrr_enabled) != Some(vrr)
                         || surface.color_update_deferred
@@ -2762,14 +2765,11 @@ impl Tty {
             linear_requested,
             dither,
             fullscreen_hdr,
+            content_hint,
         ) = {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
             let hdr_config = output_config.and_then(|o| o.hdr.clone());
-            let requested_signal = hdr_config
-                .as_ref()
-                .map(|hdr| hdr.signal)
-                .unwrap_or_default();
             let ll_dv_bpc = surface.ll_dv_bpc;
             let peak = hdr_config
                 .as_ref()
@@ -2788,9 +2788,17 @@ impl Tty {
                 .unwrap_or(DEFAULT_REFERENCE_LUMINANCE);
             drop(config);
 
-            let fullscreen_hdr = hdr_allowed
-                .then(|| niri.output_hdr_surface(output))
-                .flatten();
+            let source = hdr_config
+                .as_ref()
+                .filter(|_| hdr_allowed)
+                .map(|hdr| niri.output_hdr_source(output, hdr))
+                .unwrap_or_default();
+            let fullscreen_hdr = source.surface;
+            let requested_signal = hdr_config
+                .as_ref()
+                .map(|h| h.signal)
+                .unwrap_or_default()
+                .for_content(source.hint.unwrap_or_default());
             let blend_hdr = hdr_allowed && (always_on || fullscreen_hdr.is_some());
 
             let hdr_metadata = if blend_hdr {
@@ -2846,6 +2854,7 @@ impl Tty {
                 hdr_config.as_ref().is_some_and(|h| h.linear_blending),
                 hdr_config.is_some_and(|h| h.dither),
                 fullscreen_hdr,
+                source.hint,
             )
         };
 
@@ -3145,11 +3154,14 @@ impl Tty {
                         presentation_feedbacks,
                         target_presentation_time,
                         color_key: surface.color_retries.key(drm_compositor.vrr_enabled()),
-                        render_status: FrameRenderStatus::new(
-                            is_direct_scanout,
-                            &res.states,
-                            fullscreen_hdr.filter(|_| blend_hdr && !niri.is_locked()),
-                        ),
+                        render_status: FrameRenderStatus {
+                            content_hint,
+                            ..FrameRenderStatus::new(
+                                is_direct_scanout,
+                                &res.states,
+                                fullscreen_hdr.filter(|_| blend_hdr && !niri.is_locked()),
+                            )
+                        },
                         color_description: FrameColor {
                             description,
                             signal: blend_hdr.then_some(if blend_ll_dv {
@@ -4996,6 +5008,7 @@ fn connector_hdr_signal(state: ConnectorColorState) -> Option<niri_ipc::OutputHd
 struct HdrRenderStatus<'a> {
     current: Option<ConnectorColorState>,
     fullscreen_hdr_input: Option<blend::ContentColor>,
+    content_hint: Option<niri_ipc::HdrContent>,
     transition_pending: bool,
     format: Fourcc,
     edid: EdidHdrInfo,
@@ -5023,12 +5036,18 @@ impl HdrRenderStatus<'_> {
         let ll_dv = self.current.filter(|state| is_ll_dv_state(*state));
         let link = ll_dv.and_then(|state| state.hdmi_link);
         niri_ipc::OutputHdrDetails {
-            requested_signal: requested.map(|hdr| match hdr.signal {
-                HdrSignal::Hdr10 => niri_ipc::OutputHdrSignal::Hdr10,
-                HdrSignal::LowLatencyDolbyVision => {
-                    niri_ipc::OutputHdrSignal::LowLatencyDolbyVision
+            requested_signal: requested.map(|hdr| {
+                match hdr
+                    .signal
+                    .for_content(self.content_hint.unwrap_or_default())
+                {
+                    HdrSignal::LowLatencyDolbyVision => {
+                        niri_ipc::OutputHdrSignal::LowLatencyDolbyVision
+                    }
+                    _ => niri_ipc::OutputHdrSignal::Hdr10,
                 }
             }),
+            content_hint: self.content_hint,
             linear_blending_requested: requested.map(|hdr| hdr.linear_blending),
             linear_blending_active: pq_frame.map(|f| f.linear_blending),
             framebuffer_format: self.format.to_string(),
@@ -5113,7 +5132,10 @@ impl HdrRenderStatus<'_> {
         if self.transition_pending {
             return None;
         }
-        match (requested.signal, connector_hdr_signal(self.current?)) {
+        let signal = requested
+            .signal
+            .for_content(self.content_hint.unwrap_or_default());
+        match (signal, connector_hdr_signal(self.current?)) {
             // SDR is the normal idle state in auto mode.
             (_, None) if requested.mode == HdrMode::Auto => None,
             (_, None) if !self.hdr_supported => Some("PQ or DRM HDR properties unavailable"),
@@ -5428,7 +5450,10 @@ fn recover_after_frame_error(
         surface.compositor.surface().commit_pending(),
         queued,
         surface.hdr_vsif_recovery.in_progress(),
-        surface.color_retries.current(surface.compositor.vrr_enabled()).ll_dv_attempt,
+        surface
+            .color_retries
+            .current(surface.compositor.vrr_enabled())
+            .ll_dv_attempt,
         err,
     ) {
         ColorFrameFailure::Ignore => (),
@@ -5882,7 +5907,12 @@ mod tests {
         use niri_config::output::HdrSignal;
 
         let metadata = display_hdr_metadata(&EdidHdrInfo::default());
-        let dv = hdr_connector_color_state(Some(metadata), HdrSignal::LowLatencyDolbyVision, None, Some(12));
+        let dv = hdr_connector_color_state(
+            Some(metadata),
+            HdrSignal::LowLatencyDolbyVision,
+            None,
+            Some(12),
+        );
         let hdr10 = hdr_connector_color_state(Some(metadata), HdrSignal::Hdr10, None, None);
         let mut history = super::ColorRetries::default();
         let queued = history.key(true);
@@ -6435,6 +6465,7 @@ mod tests {
         super::HdrRenderStatus {
             current: None,
             fullscreen_hdr_input: None,
+            content_hint: None,
             transition_pending: false,
             format: super::Fourcc::Xrgb2101010,
             edid: EdidHdrInfo {
@@ -6627,6 +6658,40 @@ mod tests {
                 .dolby_vision_gamut_advertised,
             None
         );
+    }
+
+    #[test]
+    fn render_status_resolves_the_submitted_content_hint_before_reporting_fallback() {
+        use niri_config::output::{Hdr, HdrSignal};
+        use niri_ipc::{HdrContent, OutputHdrSignal};
+
+        let mut status = hdr_render_status();
+        let hdr = Hdr {
+            signal: HdrSignal::Auto,
+            ..Default::default()
+        };
+        status.current = Some(hdr_connector_color_state(
+            Some(display_hdr_metadata(&status.edid)),
+            HdrSignal::Hdr10,
+            None,
+            None,
+        ));
+        status.ll_dv_rejected = true;
+        for hint in [HdrContent::Auto, HdrContent::Hdr10, HdrContent::DolbyVision] {
+            status.content_hint = Some(hint);
+            let details = status.to_ipc(Some(&hdr), None);
+            let dv = hint == HdrContent::DolbyVision;
+            assert_eq!(details.content_hint, Some(hint));
+            assert_eq!(
+                details.requested_signal,
+                Some(if dv {
+                    OutputHdrSignal::LowLatencyDolbyVision
+                } else {
+                    OutputHdrSignal::Hdr10
+                })
+            );
+            assert_eq!(details.fallback_reason.is_some(), dv);
+        }
     }
 
     #[test]
