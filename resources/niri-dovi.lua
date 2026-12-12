@@ -217,14 +217,29 @@ mp.register_event("playback-restart", function()
 end)
 mp.add_hook("on_unload", 50, reset)
 mp.register_event("end-file", reset)
-mp.register_event("shutdown", function()
-    -- mpv stops dispatching async replies on shutdown. Only block here.
+
+local function close(clear)
+    if closed then return end
     closed = true
     grace:kill()
     debounce:kill()
     invalidate()
     if running then mp.abort_async_command(running) end
-    if window and unique_window(mp.command_native(windows)) == window then
+    -- The script will no longer dispatch async replies.
+    if clear and window and unique_window(mp.command_native(windows)) == window then
         mp.command_native(action(window, "auto"))
     end
+end
+
+mp.register_event("shutdown", function()
+    -- mpv shuts scripts down before destroying the VO. Let the mapping expire
+    -- with its PQ surface to avoid an intermediate HDR10 request on exit.
+    close(active and not mp.get_property_native("playback-abort"))
+end)
+
+-- mpv 0.42 supports load-script but has no unload-script command.
+-- Use script-message-to niri_dovi niri-dovi-unload to leave the player running.
+mp.register_script_message("niri-dovi-unload", function()
+    close(true)
+    mp.keep_running = false
 end)

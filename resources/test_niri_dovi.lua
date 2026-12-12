@@ -28,7 +28,7 @@ if mp then
             return mp.add_timeout(0, function() fn(true, execute(cmd)) end)
         end,
         abort_async_command = function(timer) timer:kill() end,
-    }, {__index = mp}), utils)
+    }, {__index = mp, __newindex = mp}), utils)
     return
 end
 
@@ -42,7 +42,7 @@ local other = {pid = 43, id = 99, is_focused = true, app_id = "mpv"}
 local function player()
     local mp, utils, timers, pending = {}, {}, {}, nil
     local p = {
-        events = {}, watch = {}, windows = {other, own}, queries = 0, actions = {},
+        events = {}, messages = {}, watch = {}, windows = {other, own}, queries = 0, actions = {},
         now = 0, visible_at = 0, target = "17",
         props = {
             ["current-tracks/video/id"] = 1,
@@ -53,6 +53,7 @@ local function player()
     function mp.get_property_number(key) assert(key == "pid"); return 42 end
     function mp.get_property_native(key) return p.props[key] end
     function mp.register_event(name, fn) p.events[name] = fn end
+    function mp.register_script_message(name, fn) p.messages[name] = fn end
     function mp.add_hook(name, _, fn) p.events[name] = fn end
     function mp.observe_property(key, format, fn)
         assert(format == "native" and (key:find("/") or key == "display-names"
@@ -140,6 +141,11 @@ local function player()
     function p.shutdown()
         p.closing = true
         p.events.shutdown()
+    end
+    function p.unload()
+        p.closing = true
+        p.messages["niri-dovi-unload"]()
+        assert(mp.keep_running == false)
     end
 
     function p.loaded()
@@ -447,17 +453,50 @@ p.step()
 p.events["start-file"]()
 p.loaded()
 p.expect("dolby-vision")
+-- The fullscreen PQ surface survives until after mpv shuts down its scripts.
+-- Clearing the hint here would select HDR10 before returning to the desktop.
 p.events["end-file"]()
-p.shutdown() -- shutdown cannot wait for the grace timer
-assert(p.actions[2] == "auto")
+local before_shutdown = p.queries
+p.shutdown()
+p.expect("dolby-vision")
+assert(p.queries == before_shutdown)
+
+-- Quitting can interrupt an outstanding write before the end-file notification.
+p = player()
+p.video(dv)
+p.step()
+p.step()
+p.props["playback-abort"] = true
+p.shutdown()
+p.expect("dolby-vision")
+assert(p.queries == 1)
+
+-- A shutdown of just the script during live playback still needs to clear.
+p = playing_dv()
+p.props["playback-abort"] = false
+p.shutdown()
 p.expect("dolby-vision auto")
+
+-- Explicit unload also covers idle playback before the grace timer fires.
+p = playing_dv()
+p.events.on_unload()
+p.props["playback-abort"] = true
+p.unload()
+p.expect("dolby-vision auto")
+
+-- Removal during a pending lookup must not apply a hint afterwards.
+p = player()
+p.video(dv)
+assert(p.step())
+p.unload()
+p.expect("")
 
 p = player()
 p.video(dv)
 p.step()
 p.step()
 p.windows = {{pid = 42, id = 18}}
-p.shutdown()
+p.unload()
 p.expect("dolby-vision")
 
 -- Restart can wake a sleeping retry or try once after exhaustion, never loop.
@@ -506,7 +545,7 @@ p.windows, p.target = {replacement}, "18"
 p.property("vo-configured", false)
 p.property("vo-configured", true)
 p.expect("dolby-vision dolby-vision")
-p.shutdown()
+p.unload()
 p.expect("dolby-vision dolby-vision auto")
 
 -- Rebuilding the window invalidates an outstanding query for its predecessor.
