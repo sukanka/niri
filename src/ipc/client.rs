@@ -527,12 +527,7 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                         println!("Config loaded {status}");
                     }
                     Event::ScreenshotCaptured { path } => {
-                        let mut parts = vec![];
-                        parts.push("copied to clipboard".to_string());
-                        if let Some(path) = &path {
-                            parts.push(format!("saved to {path}"));
-                        }
-                        let description = parts.join(" and ");
+                        let description = format_screenshot_destination(path.as_deref());
                         println!("Screenshot captured: {description}");
                     }
                     Event::CastsChanged { casts } => {
@@ -988,6 +983,14 @@ fn print_cast(cast: &Cast) {
     }
 }
 
+fn format_screenshot_destination(path: Option<&str>) -> String {
+    // A path can also come from an HDR screenshot, which leaves the clipboard untouched.
+    match path {
+        Some(path) => format!("saved to {path}"),
+        None => String::from("copied to clipboard"),
+    }
+}
+
 fn fmt_rounded(x: f64) -> String {
     let r = x.round();
     if (r - x).abs() <= 0.005 {
@@ -1015,6 +1018,15 @@ mod tests {
     use insta::assert_snapshot;
 
     use super::*;
+
+    #[test]
+    fn saved_screenshot_does_not_imply_a_clipboard_copy() {
+        assert_eq!(
+            format_screenshot_destination(Some("/tmp/screen.png")),
+            "saved to /tmp/screen.png"
+        );
+        assert_eq!(format_screenshot_destination(None), "copied to clipboard");
+    }
 
     #[test]
     fn render_status_reports_committed_hdr_signal() {

@@ -184,6 +184,7 @@ use crate::render_helpers::blend::{
 };
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
+use crate::render_helpers::linear::{HdrCapture, OutputComposition};
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::{NiriCaptureRenderer, NiriRenderer};
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
@@ -7252,6 +7253,60 @@ impl Niri {
             .context("error saving screenshot")
     }
 
+    fn capture_hdr_screenshot(
+        &mut self,
+        backend: &mut Backend,
+        output_name: Option<&str>,
+        include_pointer: bool,
+    ) -> anyhow::Result<(Size<i32, Physical>, Vec<u8>)> {
+        let output = match output_name {
+            Some(name) => self
+                .output_by_name_match(name)
+                .with_context(|| format!("no output matching {name:?}"))?,
+            None => self.layout.active_output().context("no focused output")?,
+        }
+        .clone();
+        let hdr = hdr_capture_blend(&output)?;
+        let mode = output.current_mode().context("output has no active mode")?;
+        let size = output.current_transform().transform_size(mode.size);
+        let scale = Scale::from(output.current_scale().fractional_scale());
+
+        self.update_render_elements(Some(&output));
+        let pixels = crate::with_output_renderer_any!(backend, Some(&output), |renderer| {
+            render_hdr_screenshot(renderer, size, scale, hdr, |renderer| {
+                let ctx = RenderCtx {
+                    renderer,
+                    target: RenderTarget::ScreenCapture,
+                    xray: None,
+                };
+                self.render_to_vec(ctx, &output, include_pointer)
+            })
+        })
+        .context("no renderer for HDR screenshot")??;
+        Ok((size, pixels))
+    }
+
+    pub(crate) fn screenshot_screen_hdr(
+        &mut self,
+        backend: &mut Backend,
+        output_name: Option<&str>,
+        include_pointer: bool,
+        path: String,
+    ) -> anyhow::Result<()> {
+        let (size, pixels) = self.capture_hdr_screenshot(backend, output_name, include_pointer)?;
+        let event_tx = self.screenshot_event_sender();
+        thread::spawn(move || {
+            let result = crate::utils::hdr_png::encode(size.w as u32, size.h as u32, &pixels)
+                .and_then(|png| std::fs::write(&path, png).context("error writing PNG"));
+            if let Err(err) = result {
+                warn!("error saving HDR screenshot to {path:?}: {err:#}");
+                return;
+            }
+            let _ = event_tx.send(Some(path));
+        });
+        Ok(())
+    }
+
     pub fn screenshot_window<R: NiriCaptureRenderer>(
         &self,
         renderer: &mut R,
@@ -7325,6 +7380,18 @@ impl Niri {
             .context("error saving screenshot")
     }
 
+    fn screenshot_event_sender(&self) -> calloop::channel::SyncSender<Option<String>> {
+        let (tx, rx) = calloop::channel::sync_channel(1);
+        self.event_loop
+            .insert_source(rx, move |event, _, state| {
+                if let calloop::channel::Event::Msg(path) = event {
+                    state.ipc_screenshot_taken(path);
+                }
+            })
+            .unwrap();
+        tx
+    }
+
     pub fn save_screenshot(
         &self,
         size: Size<i32, Physical>,
@@ -7364,16 +7431,7 @@ impl Niri {
             })
             .unwrap();
 
-        // Prepare to send screenshot completion event back to main thread.
-        let (event_tx, event_rx) = calloop::channel::sync_channel::<Option<String>>(1);
-        self.event_loop
-            .insert_source(event_rx, move |event, _, state| match event {
-                calloop::channel::Event::Msg(path) => {
-                    state.ipc_screenshot_taken(path);
-                }
-                calloop::channel::Event::Closed => (),
-            })
-            .unwrap();
+        let event_tx = self.screenshot_event_sender();
 
         // Encode and save the image in a thread as it's slow.
         thread::spawn(move || {
@@ -8324,6 +8382,93 @@ niri_render_elements! {
     }
 }
 
+fn hdr_capture_blend(output: &Output) -> anyhow::Result<HdrCapture> {
+    // Read the blend space and luminances from the same accepted frame.
+    let frame = OutputColorState::committed_frame(output)
+        .with_context(|| format!("no committed HDR state for output {}", output.name()))?;
+    let desc = frame.description;
+    ensure!(
+        desc.transfer == CmTransferFunction::St2084Pq
+            && desc.primaries.named == Some(CmPrimaries::Bt2020),
+        "output {} is not currently in PQ/BT.2020 HDR mode",
+        output.name()
+    );
+    let (_, _, reference) = desc.luminances.context("missing HDR reference luminance")?;
+    ensure!(reference > 0, "invalid HDR reference luminance");
+    // The encoding always spans 10,000 cd/m². Tone map to the committed display target.
+    let reference = f64::from(reference);
+    let peak = crate::render_helpers::blend::output_peak_luminance(
+        true,
+        reference,
+        desc.mastering_luminance
+            .map(|(_, peak)| peak)
+            .or(desc.max_cll)
+            .unwrap_or(0)
+            .try_into()?,
+    );
+    Ok(HdrCapture {
+        reference_luminance: reference,
+        peak_luminance: peak,
+        linear_blending: frame.linear_blending,
+    })
+}
+
+fn render_hdr_screenshot<R: NiriCaptureRenderer, E: RenderElement<R>>(
+    renderer: &mut R,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    hdr: HdrCapture,
+    mut scene: impl FnMut(&mut R) -> Vec<E>,
+) -> anyhow::Result<Vec<u8>> {
+    use smithay::backend::renderer::Texture;
+
+    let format = Fourcc::Abgr2101010;
+    let mut texture = crate::render_helpers::create_texture(renderer, size, format)
+        .context("error creating HDR screenshot texture")?;
+    let expected_size = size.to_logical(1).to_buffer(1, Transform::Normal);
+    ensure!(
+        texture.format() == Some(format) && texture.size() == expected_size,
+        "expected a full-size ABGR2101010 HDR target"
+    );
+    let mapping =
+        OutputComposition::default().capture(renderer, size, hdr, |renderer, composition| {
+            let elements = scene(renderer);
+            let mut target = renderer
+                .bind(&mut texture)
+                .context("error binding HDR screenshot")?;
+            let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+            let _sync = composition
+                .render(
+                    &mut tracker,
+                    renderer,
+                    &mut target,
+                    0,
+                    &elements,
+                    Color32F::BLACK,
+                )
+                .context("error rendering 10-bit HDR screenshot")?
+                .sync;
+            crate::render_helpers::copy_framebuffer(renderer, &target, format)
+                .context("error copying 10-bit HDR screenshot")
+        })?;
+    ensure!(
+        Texture::format(&mapping) == Some(format) && mapping.size() == expected_size,
+        "expected a full-size ABGR2101010 HDR readback"
+    );
+    let pixels = renderer
+        .map_texture(&mapping)
+        .context("error mapping HDR screenshot")?;
+    if let Some(gles) = renderer.as_gles_renderer() {
+        // An unsupported glReadPixels format can set a GL error without failing the map.
+        let error = gles.with_context(|gl| unsafe { gl.GetError() })?;
+        ensure!(
+            error == smithay::backend::renderer::gles::ffi::NO_ERROR,
+            "GLES error reading 10-bit HDR screenshot: {error:#x}"
+        );
+    }
+    Ok(pixels.to_vec())
+}
+
 /// Combines per-output RGBA8 screenshots into one image covering `geo`.
 ///
 /// Each shot is `(pixels, size, dst)`: the output rendered at its own scale with physical `size`,
@@ -8384,4 +8529,251 @@ fn compose_screenshot(
     }
 
     out
+}
+
+#[cfg(test)]
+mod hdr_screenshot_tests {
+    use super::*;
+    use crate::render_helpers::linear::tests::{check_half_pq, half_pq};
+    use crate::tests::{gpu, Fixture};
+
+    #[test]
+    fn requires_committed_pq_bt2020() {
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        let output = f.niri_output(1);
+        assert!(hdr_capture_blend(&output).is_err());
+        OutputColorState::set_committed(&output, ImageDescription::SRGB);
+        assert!(hdr_capture_blend(&output).is_err());
+
+        let mut desc = f.niri().output_description_for_blend(&output, true);
+        OutputColorState::set_committed(&output, desc);
+        assert_eq!(
+            hdr_capture_blend(&output).unwrap(),
+            HdrCapture {
+                reference_luminance: 203.,
+                peak_luminance: 500.,
+                linear_blending: false,
+            }
+        );
+        let mut frame = OutputColorState::committed_frame(&output).unwrap();
+        frame.linear_blending = true;
+        OutputColorState::set_committed_frame(&output, frame);
+        assert!(hdr_capture_blend(&output).unwrap().linear_blending);
+        desc.luminances = Some((0, 10000, 240));
+        desc.mastering_luminance = Some((0, 800));
+        desc.max_cll = Some(800);
+        OutputColorState::set_committed(&output, desc);
+        assert_eq!(
+            hdr_capture_blend(&output).unwrap(),
+            HdrCapture {
+                reference_luminance: 240.,
+                peak_luminance: 800.,
+                linear_blending: false,
+            }
+        );
+        desc.primaries.named = Some(CmPrimaries::Srgb);
+        OutputColorState::set_committed(&output, desc);
+        assert!(hdr_capture_blend(&output).is_err());
+    }
+
+    #[test]
+    fn output_selection_and_screen_capture_privacy() {
+        use smithay::reexports::wayland_server::backend::ObjectId;
+        use smithay::reexports::wayland_server::Resource as _;
+        use wayland_client::protocol::wl_shm::Format;
+
+        let config = Config::parse_mem(
+            r#"
+            hotkey-overlay { skip-at-startup; }
+            window-rule {
+                match title="private"
+                block-out-from "screen-capture"
+            }"#,
+        )
+        .unwrap();
+        let mut f = Fixture::with_config(config);
+        if let Err(err) = f.niri_state().backend.headless().add_renderer() {
+            gpu::skip("the headless backend's renderer", &err);
+            return;
+        }
+        f.niri()
+            .shm_state
+            .update_formats([wl_shm::Format::Abgr2101010]);
+        f.add_output(1, (160, 120));
+        f.add_output(2, (100, 80));
+        f.niri_focus_output(1);
+        let hdr = f.niri_output(1);
+        OutputColorState::set_committed(&hdr, f.niri().output_description_for_blend(&hdr, true));
+        OutputColorState::set_committed(&f.niri_output(2), ImageDescription::SRGB);
+
+        let id = f.add_client();
+        let window = f.client(id).create_window();
+        let surface = window.surface.clone();
+        window.set_fullscreen(None);
+        window.commit();
+        f.roundtrip(id);
+        let window = f.client(id).window(&surface);
+        window.attach_shm_pixels(1, 1, Format::Xrgb8888, &[255; 4]);
+        window.set_size(160, 120);
+        window.ack_last_and_commit();
+        f.double_roundtrip(id);
+        f.niri_complete_animations();
+
+        let capture = |f: &mut Fixture, output: Option<&str>| {
+            let state = f.niri_state();
+            state
+                .niri
+                .capture_hdr_screenshot(&mut state.backend, output, false)
+        };
+        let center = |(size, pixels): (Size<i32, Physical>, Vec<u8>)| {
+            assert_eq!(size, (160, 120).into());
+            let offset = (60 * 160 + 80) * 4;
+            u32::from_le_bytes(pixels[offset..offset + 4].try_into().unwrap()) & 0x3fff_ffff
+        };
+        assert!(capture(&mut f, Some("missing")).is_err());
+        assert!(capture(&mut f, Some("headless-2")).is_err());
+        let white = center(capture(&mut f, None).unwrap());
+        assert!(
+            (593..=595).contains(&(white & 1023)),
+            "center: {}",
+            white & 1023
+        );
+
+        // Check native PQ codes above SDR white before applying the privacy rule.
+        let pq = 777u32 | (700 << 10) | (635 << 20);
+        f.client(id).create_and_attach_bt2100_description(&surface);
+        let window = f.client(id).window(&surface);
+        window.attach_shm_pixels(1, 1, Format::Abgr2101010, &(pq | (3 << 30)).to_le_bytes());
+        window.commit();
+        f.double_roundtrip(id);
+        assert_eq!(center(capture(&mut f, None).unwrap()), pq);
+
+        // A single-pixel surface over the fullscreen black backdrop. Only the
+        // committed blend flag changes between captures of the same surface.
+        let window = f.client(id).window(&surface);
+        let rgb = 0x6000_0000;
+        let buffer = window
+            .spbm
+            .create_u32_rgba_buffer(rgb, rgb, rgb, 0x8000_0000, &window.qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 1, 1);
+        window.commit();
+        f.double_roundtrip(id);
+        let fast = center(capture(&mut f, None).unwrap());
+        check_half_pq("headless screenshot", fast & 1023, false);
+        let mut frame = OutputColorState::committed_frame(&hdr).unwrap();
+        frame.linear_blending = true;
+        OutputColorState::set_committed_frame(&hdr, frame);
+        let linear = center(capture(&mut f, None).unwrap());
+        check_half_pq("headless screenshot", linear & 1023, true);
+
+        let lock = ExtSessionLockV1::from_id(&f.niri().display_handle, ObjectId::null()).unwrap();
+        f.niri().lock_state = LockState::Locked(lock);
+        let locked = center(capture(&mut f, None).unwrap());
+        assert!(
+            (locked & 1023) > (locked >> 10 & 1023),
+            "expected the red lock background"
+        );
+        f.niri().lock_state = LockState::Unlocked;
+        assert_eq!(center(capture(&mut f, None).unwrap()), linear);
+
+        f.client(id).window(&surface).set_title("private");
+        f.double_roundtrip(id);
+        f.niri_focus_output(2);
+        f.niri_complete_animations();
+        assert!(capture(&mut f, None).is_err());
+        assert_eq!(center(capture(&mut f, Some("headless-1")).unwrap()), 0);
+    }
+
+    #[test]
+    fn gles_preserves_adjacent_pq_codes_and_restores_sdr() {
+        if let Some(mut renderer) = gpu::gles_renderer() {
+            check_hdr_screenshot(&mut renderer);
+        }
+    }
+
+    #[test]
+    fn gles_screenshot_builds_offscreen_content_in_the_capture_space() {
+        use crate::render_helpers::offscreen::OffscreenBuffer;
+
+        let Some(mut renderer) = gpu::gles_renderer() else {
+            return;
+        };
+        let source = [half_pq(&mut renderer)];
+        let offscreen = OffscreenBuffer::default();
+        let scale = Scale::from(1.);
+        for linear_blending in [false, true, false] {
+            let hdr = HdrCapture {
+                reference_luminance: 203.,
+                peak_luminance: 1000.,
+                linear_blending,
+            };
+            let pixels =
+                render_hdr_screenshot(&mut renderer, (1, 1).into(), scale, hdr, |renderer| {
+                    let (element, _, _) = offscreen.render(renderer, scale, &source).unwrap();
+                    vec![element]
+                })
+                .unwrap();
+            let word = u32::from_le_bytes(pixels.try_into().unwrap());
+            check_half_pq("offscreen screenshot", word & 1023, linear_blending);
+        }
+    }
+
+    #[test]
+    fn vulkan_preserves_adjacent_pq_codes_and_restores_sdr() {
+        if let Some(mut renderer) = gpu::vulkan_renderer() {
+            check_hdr_screenshot(&mut renderer);
+        }
+    }
+
+    fn check_hdr_screenshot<R: NiriCaptureRenderer>(renderer: &mut R) {
+        let elements = [1., 0.996, 0.992, 0.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, gray)| {
+                let buffer = SolidColorBuffer::new((1., 1.), [gray, gray, gray, 1.]);
+                SolidColorRenderElement::from_buffer(&buffer, (0., i as f64), 1., Kind::Unspecified)
+            });
+        let size = Size::from((1, 4));
+        let scale = Scale::from(1.);
+        let hdr = HdrCapture {
+            reference_luminance: 203.,
+            peak_luminance: 800.,
+            linear_blending: false,
+        };
+        let pixels =
+            render_hdr_screenshot(renderer, size, scale, hdr, |_| elements.clone().collect())
+                .unwrap();
+        gpu::check_gl_error(renderer).unwrap();
+        let codes: Vec<_> = pixels
+            .chunks_exact(4)
+            .map(|p| u32::from_le_bytes(p.try_into().unwrap()) & 1023)
+            .collect();
+        assert_eq!(codes, [594, 593, 592, 0]);
+
+        let pixel = half_pq(renderer);
+        for linear_blending in [false, true] {
+            let hdr = HdrCapture {
+                peak_luminance: 1000.,
+                linear_blending,
+                ..hdr
+            };
+            let pixels =
+                render_hdr_screenshot(renderer, (1, 1).into(), scale, hdr, |_| vec![pixel.clone()])
+                    .unwrap();
+            let word = u32::from_le_bytes(pixels.try_into().unwrap());
+            check_half_pq("HDR screenshot", word & 1023, linear_blending);
+        }
+        let sdr = render_to_vec(
+            renderer,
+            size,
+            scale,
+            Transform::Normal,
+            Fourcc::Abgr8888,
+            elements,
+        )
+        .unwrap();
+        assert_eq!(&sdr[..4], &[255; 4]);
+    }
 }

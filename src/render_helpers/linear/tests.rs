@@ -22,6 +22,40 @@ fn nits(pq: f64) -> f64 {
     10000. * ((p - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * p)).powf(16384. / 2610.)
 }
 
+pub(crate) fn half_pq<R: NiriRenderer>(renderer: &mut R) -> TextureRenderElement<R::NiriTextureId> {
+    // Exact binary16 values for PQ 0.75 premultiplied by 0.5 alpha.
+    let bytes = [0x3600u16, 0x3600, 0x3600, 0x3800]
+        .into_iter()
+        .flat_map(u16::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let texture = TextureBuffer::from_memory(
+        renderer,
+        &bytes,
+        Fourcc::Abgr16161616f,
+        (1, 1),
+        false,
+        1.,
+        Transform::Normal,
+        vec![],
+    )
+    .unwrap()
+    .with_content_color(PQ);
+    TextureRenderElement::from_texture_buffer(texture, (0., 0.), 1., None, None, Kind::Unspecified)
+}
+
+pub(crate) fn check_half_pq(capture: &str, code: u32, linear: bool) {
+    let actual = nits(f64::from(code) / 1023.);
+    let expected = if linear { nits(0.75) / 2. } else { nits(0.375) };
+    eprintln!(
+        "{capture} linear={linear}, 50% of {:.2} nit over black, PQ10 {code} = {actual:.2} nit",
+        nits(0.75)
+    );
+    assert!(
+        (actual - expected).abs() < expected * 0.007,
+        "{actual} vs {expected}"
+    );
+}
+
 fn draw<R: NiriRenderer>(
     renderer: &mut R,
     composition: &mut OutputComposition<R::Offscreen, R::NiriTextureId>,
@@ -400,11 +434,23 @@ fn fp16_probe_failure_keeps_pq_and_retries_after_resize() {
     };
     let mut composition = OutputComposition::default();
     // A zero-width texture is not framebuffer-complete even on an FP16-capable GPU.
-    composition.prepare(&mut renderer, (0, 2).into(), HDR, true);
-    assert!(!composition.linear());
+    let hdr = HdrCapture {
+        reference_luminance: 203.,
+        peak_luminance: 1000.,
+        linear_blending: true,
+    };
+    composition.capture(
+        &mut renderer,
+        (0, 2).into(),
+        hdr,
+        |renderer, composition| {
+            assert!(!composition.linear());
+            assert_eq!(FrameColor::for_renderer(renderer).encoding, Encoding::Pq);
+        },
+    );
     assert_eq!(
-        FrameColor::for_renderer(&mut renderer).encoding,
-        Encoding::Pq
+        FrameColor::for_renderer(&mut renderer),
+        FrameColor::default()
     );
     let mut tracker = OutputDamageTracker::new((2, 2), 1., Transform::Normal);
     let mut output: GlesTexture = renderer
@@ -428,6 +474,68 @@ fn fp16_probe_failure_keeps_pq_and_retries_after_resize() {
     composition.prepare(&mut renderer, (2, 2).into(), HDR, true);
     assert!(composition.linear());
     composition.finish(&mut renderer);
+}
+
+#[test]
+fn capture_rebuilds_in_pq_after_a_failed_linear_pass() {
+    use smithay::backend::renderer::gles::GlesTexture;
+    use smithay::backend::renderer::{Bind as _, Offscreen as _};
+    use smithay::output::{Output, PhysicalProperties, Subpixel};
+
+    let Some(mut renderer) = gpu::gles_renderer() else {
+        return;
+    };
+    let size = (1, 1).into();
+    let mut texture: GlesTexture = renderer
+        .create_buffer(Fourcc::Abgr2101010, (1, 1).into())
+        .unwrap();
+    let mut target = renderer.bind(&mut texture).unwrap();
+    // A tracker with no active mode fails inside the first pass, after scene preparation.
+    let inactive = Output::new(
+        "inactive".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+            serial_number: String::new(),
+        },
+    );
+    let hdr = HdrCapture {
+        reference_luminance: 203.,
+        peak_luminance: 1000.,
+        linear_blending: true,
+    };
+    let mut attempts = Vec::new();
+    let mut composition = OutputComposition::default();
+    let sync = composition
+        .capture(&mut renderer, size, hdr, |renderer, composition| {
+            attempts.push(FrameColor::for_renderer(renderer).encoding);
+            let mut damage = if attempts.len() == 1 {
+                OutputDamageTracker::from_output(&inactive)
+            } else {
+                OutputDamageTracker::new(size, 1., Transform::Normal)
+            };
+            let elements = [half_pq(renderer)];
+            composition
+                .render(
+                    &mut damage,
+                    renderer,
+                    &mut target,
+                    0,
+                    &elements,
+                    Color32F::BLACK,
+                )
+                .map(|result| result.sync)
+        })
+        .unwrap();
+    sync.wait().unwrap();
+    assert_eq!(attempts, [Encoding::Linear, Encoding::Pq]);
+    assert_eq!(
+        FrameColor::for_renderer(&mut renderer),
+        FrameColor::default()
+    );
+    assert!(!composition.linear());
 }
 
 /// Exercise TtyRenderer's real render-device intermediate, MultiFrame copy and

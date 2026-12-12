@@ -258,6 +258,25 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set))]
         path: Option<String>,
     },
+    /// Save an HDR screen as a PQ/BT.2020 PNG without changing the clipboard.
+    ///
+    /// Stores 10 significant bits per channel in a 16-bit RGB PNG. Requires an active HDR
+    /// output and 10-bit readback. The compositor logs capture failures without writing SDR.
+    ScreenshotScreenHdr {
+        /// Destination PNG file. IPC clients must supply an absolute path.
+        #[cfg_attr(feature = "clap", arg(long, value_parser = screenshot_hdr_path))]
+        #[serde(deserialize_with = "deserialize_screenshot_hdr_path")]
+        path: String,
+
+        /// Output name. Defaults to the focused output.
+        #[cfg_attr(feature = "clap", arg(short, long))]
+        output: Option<String>,
+
+        /// Whether to include the mouse pointer in the screenshot. Defaults to true.
+        #[cfg_attr(feature = "clap", arg(short = 'p', long, action = clap::ArgAction::Set, default_value_t = default_show_pointer()))]
+        #[serde(default = "default_show_pointer")]
+        show_pointer: bool,
+    },
     /// Screenshot a window.
     #[cfg_attr(feature = "clap", clap(about = "Screenshot the focused window"))]
     ScreenshotWindow {
@@ -971,6 +990,29 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         path: Option<String>,
     },
+}
+
+fn default_show_pointer() -> bool {
+    true
+}
+
+#[cfg(feature = "clap")]
+fn screenshot_hdr_path(path: &str) -> Result<String, String> {
+    std::path::absolute(path)
+        .map_err(|err| err.to_string())?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| String::from("screenshot path is not valid UTF-8"))
+}
+
+fn deserialize_screenshot_hdr_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let path = String::deserialize(deserializer)?;
+    if !std::path::Path::new(&path).is_absolute() {
+        return Err(serde::de::Error::custom("screenshot path must be absolute"));
+    }
+    Ok(path)
 }
 
 /// Change in window or column size.

@@ -134,6 +134,12 @@ pub enum Action {
         // Path; not settable from knuffel
         Option<String>,
     ),
+    #[knuffel(skip)]
+    ScreenshotScreenHdr {
+        path: String,
+        output: Option<String>,
+        show_pointer: bool,
+    },
     ScreenshotWindow(
         #[knuffel(property(name = "write-to-disk"), default = true)] bool,
         #[knuffel(property(name = "show-pointer"), default = false)] bool,
@@ -421,6 +427,15 @@ impl From<niri_ipc::Action> for Action {
                 show_pointer,
                 path,
             } => Self::ScreenshotScreen(write_to_disk, show_pointer, path),
+            niri_ipc::Action::ScreenshotScreenHdr {
+                path,
+                output,
+                show_pointer,
+            } => Self::ScreenshotScreenHdr {
+                path,
+                output,
+                show_pointer,
+            },
             niri_ipc::Action::ScreenshotWindow {
                 id: None,
                 write_to_disk,

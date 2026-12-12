@@ -17,9 +17,16 @@ use super::shaders::Shaders;
 use crate::backend::tty_renderer::TtyOffscreen;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) type TtyComposition = OutputComposition<TtyOffscreen, MultiTexture>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HdrCapture {
+    pub reference_luminance: f64,
+    pub peak_luminance: f64,
+    pub linear_blending: bool,
+}
 
 #[derive(Debug)]
 pub(crate) struct OutputComposition<T, S> {
@@ -115,6 +122,27 @@ impl<T: Texture, S: Texture + 'static> OutputComposition<T, S> {
             self.invalidate = true;
             warn!("linear HDR composition failed, falling back to PQ blending");
         }
+        result
+    }
+
+    /// Build snapshots and draw in the same space. If the linear pass itself fails,
+    /// rebuild the scene once in PQ before returning any pixels to the caller.
+    pub fn capture<R: NiriRenderer<Offscreen = T, NiriTextureId = S>, V>(
+        &mut self,
+        renderer: &mut R,
+        size: Size<i32, Physical>,
+        hdr: HdrCapture,
+        mut draw: impl FnMut(&mut R, &mut Self) -> V,
+    ) -> V {
+        let blend = Some((hdr.reference_luminance, hdr.peak_luminance));
+        self.prepare(renderer, size, blend, hdr.linear_blending);
+        let linear = self.linear();
+        let mut result = draw(renderer, self);
+        if linear && !self.linear() {
+            self.prepare(renderer, size, blend, hdr.linear_blending);
+            result = draw(renderer, self);
+        }
+        self.finish(renderer);
         result
     }
 

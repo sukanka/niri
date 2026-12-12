@@ -777,6 +777,20 @@ impl State {
                     });
                 }
             }
+            Action::ScreenshotScreenHdr {
+                path,
+                output,
+                show_pointer,
+            } => {
+                if let Err(err) = self.niri.screenshot_screen_hdr(
+                    &mut self.backend,
+                    output.as_deref(),
+                    show_pointer,
+                    path,
+                ) {
+                    warn!("error taking HDR screenshot: {err:#}");
+                }
+            }
             Action::ConfirmScreenshot { write_to_disk } => {
                 self.confirm_screenshot(write_to_disk);
             }
@@ -5411,6 +5425,48 @@ mod tests {
 
     use super::*;
     use crate::animation::Clock;
+
+    #[test]
+    fn hdr_screenshot_action() {
+        use clap::Parser as _;
+
+        let parse = |args: &[&str]| niri_ipc::Action::try_parse_from(args);
+        assert!(parse(&["action", "screenshot-screen-hdr"]).is_err());
+        let cli = parse(&[
+            "action",
+            "screenshot-screen-hdr",
+            "--path",
+            "screen.png",
+            "--output",
+            "DP-1",
+            "--show-pointer",
+            "false",
+        ])
+        .unwrap();
+        let path = std::path::absolute("screen.png").unwrap();
+        assert_eq!(
+            serde_json::to_value(cli).unwrap(),
+            serde_json::json!({"ScreenshotScreenHdr": {
+                "path": path, "output": "DP-1", "show_pointer": false
+            }})
+        );
+        let ipc = |path: &str| {
+            serde_json::from_value::<niri_ipc::Action>(serde_json::json!({
+                "ScreenshotScreenHdr": { "path": path }
+            }))
+        };
+        assert!(ipc("relative.png").is_err());
+        let action = Action::from(ipc(path.to_str().unwrap()).unwrap());
+        assert!(!allowed_when_locked(&action));
+        assert!(matches!(
+            action,
+            Action::ScreenshotScreenHdr {
+                output: None,
+                show_pointer: true,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn bindings_suppress_keys() {

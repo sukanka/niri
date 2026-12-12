@@ -356,7 +356,8 @@ Actions for taking screenshots.
 - `screenshot`: opens the built-in interactive screenshot UI.
 - `screenshot-screen`, `screenshot-window`: takes a screenshot of the focused screen or window respectively.
 
-The screenshot is both stored to the clipboard and saved to disk, according to the [`screenshot-path` option](./Configuration:-Miscellaneous.md#screenshot-path).
+These actions tone map HDR content to SDR. The screenshot is copied to the clipboard and saved to disk according to the [`screenshot-path` option](./Configuration:-Miscellaneous.md#screenshot-path).
+To save an HDR image, use [`screenshot-screen-hdr`](#screenshot-screen-hdr).
 
 <sup>Since: 25.02</sup> You can disable saving to disk for a specific bind with the `write-to-disk=false` property:
 
@@ -392,6 +393,35 @@ binds {
     Alt+Print { screenshot-window show-pointer=true; }
 }
 ```
+
+#### `screenshot-screen-hdr`
+
+<sup>Since: next release</sup>
+
+Save an HDR screenshot of one output without changing the clipboard.
+This action is available through `niri msg` and IPC only. You can't bind it directly in KDL.
+
+First check [`niri msg render-status`](./Configuration:-Outputs.md#checking-hdr-output).
+Wait for a successful DRM commit with PQ/BT.2020 output (HDR10 or LLDV).
+A configured HDR preference or a pending mode change isn't enough.
+
+```sh
+niri msg action screenshot-screen-hdr --path screen.png --output DP-1 --show-pointer false
+```
+
+`--path` is required even if you set `screenshot-path`. Give a filename in an existing directory.
+`niri msg` resolves relative paths. Raw IPC requests require an absolute path.
+Omit `--output` to use the focused monitor. The pointer is included by default.
+
+Niri renders the scene again using the last committed frame's [linear blending](./Configuration:-Outputs.md#linear-blending) state, reference white, peak and any [LLDV gamut limit](./Configuration:-Outputs.md#low-latency-dolby-vision).
+If the linear pass fails, niri retries once with PQ blending and no LLDV gamut limit.
+Niri respects [`block-out-from "screen-capture"`](./Configuration:-Window-Rules.md#block-out-from).
+
+Niri expands the 10-bit `ABGR2101010` readback to a 16-bit RGB PNG with 10 significant bits per channel (`sBIT`).
+The `cICP` chunk marks full-range PQ/BT.2020 RGB and `cHRM` records the chromaticities.
+
+Saving is asynchronous. Check the file or the `ScreenshotCaptured` IPC event for completion.
+If HDR or 10-bit readback is unavailable, niri logs the failure and doesn't write an SDR substitute.
 
 #### `toggle-keyboard-shortcuts-inhibit`
 

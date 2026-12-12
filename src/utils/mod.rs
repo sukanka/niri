@@ -41,6 +41,7 @@ use wayland_backend::server::Credentials;
 use crate::handlers::KdeDecorationsModeState;
 use crate::niri::ClientState;
 
+pub(crate) mod hdr_png;
 pub mod id;
 pub mod region;
 pub mod scale;
