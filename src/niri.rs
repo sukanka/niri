@@ -67,7 +67,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmC
 use smithay::reexports::wayland_protocols_misc::server_decoration as _server_decoration;
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 use smithay::reexports::wayland_server::backend::{
-    ClientData, ClientId, DisconnectReason, GlobalId,
+    ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
 };
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -655,9 +655,9 @@ pub enum LockState {
 
 #[derive(PartialEq, Eq)]
 pub enum LockRenderState {
-    /// The output displays a normal session frame.
+    /// The output has not been secured for this lock request yet.
     Unlocked,
-    /// The output displays a locked frame.
+    /// The output has presented a lock frame or was successfully blanked.
     Locked,
 }
 
@@ -5774,11 +5774,10 @@ impl Niri {
         }
 
         // A failed TTY clear may have left the previous framebuffer visible on this output.
-        let blanked = !self.monitors_active
-            && backend
-                .tty_checked()
-                .is_none_or(|tty| tty.output_is_cleared(output));
-        self.update_lock_after_redraw(output, res, blanked);
+        let tty = backend.tty_checked();
+        let blanked =
+            !self.monitors_active && tty.as_ref().is_none_or(|tty| tty.output_is_cleared(output));
+        self.update_lock_after_redraw(output, res, tty.is_some(), blanked);
 
         self.refresh_on_demand_vrr(backend, output);
 
@@ -7760,11 +7759,12 @@ impl Niri {
                     self.lock_state = LockState::Locked(lock);
                 } else {
                     // Bound the whole attempt, even if a retry or page flip never arrives.
+                    let lock_id = confirmation.ext_session_lock().id();
                     let timer = Timer::from_duration(Duration::from_secs(5));
                     let deadline_token = self
                         .event_loop
-                        .insert_source(timer, |_, _, state| {
-                            if matches!(state.niri.lock_state, LockState::Locking { .. }) {
+                        .insert_source(timer, move |_, _, state| {
+                            if state.niri.pending_lock_id().as_ref() == Some(&lock_id) {
                                 warn!("timed out waiting for lock frames");
                                 state.niri.unlock();
                             }
@@ -7785,19 +7785,51 @@ impl Niri {
         }
     }
 
-    fn update_lock_after_redraw(&mut self, output: &Output, res: RenderResult, blanked: bool) {
-        if !matches!(self.lock_state, LockState::Locking { .. }) {
+    pub(crate) fn pending_lock_id(&self) -> Option<ObjectId> {
+        match &self.lock_state {
+            LockState::Locking { confirmation, .. } => Some(confirmation.ext_session_lock().id()),
+            _ => None,
+        }
+    }
+
+    fn update_lock_after_redraw(
+        &mut self,
+        output: &Output,
+        res: RenderResult,
+        tty: bool,
+        blanked: bool,
+    ) {
+        let Some(id) = self.pending_lock_id() else {
+            return;
+        };
+        let secured = match res {
+            RenderResult::Retry => return,
+            // queue_frame() can leave a frame queued or pending. Neither proves presentation.
+            RenderResult::Submitted if tty => return,
+            RenderResult::Submitted => true,
+            // No damage cannot establish that the first TTY lock frame was presented.
+            RenderResult::NoDamage => !tty,
+            RenderResult::Skipped => blanked,
+        };
+        self.finish_lock_frame(output, id, secured);
+    }
+
+    pub(crate) fn finish_lock_frame(&mut self, output: &Output, id: ObjectId, secured: bool) {
+        // An old flip can outlive a failed attempt and arrive during a different lock.
+        if self.pending_lock_id() != Some(id) {
             return;
         }
-        let state = self.output_state.get_mut(output).unwrap();
+        let Some(state) = self.output_state.get_mut(output) else {
+            return;
+        };
         if state.lock_render_state == LockRenderState::Locked {
             return;
         }
-        match res {
-            RenderResult::Retry => return,
-            RenderResult::Skipped if !blanked => return self.unlock(),
-            _ => state.lock_render_state = LockRenderState::Locked,
+        if !secured {
+            self.unlock();
+            return;
         }
+        state.lock_render_state = LockRenderState::Locked;
         self.maybe_finish_locking();
     }
 
@@ -8642,6 +8674,8 @@ fn compose_screenshot(
 
 #[cfg(test)]
 mod lock_tests {
+    use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Event as LockEvent;
+
     use super::*;
     use crate::tests::Fixture;
 
@@ -8659,6 +8693,15 @@ mod lock_tests {
         f.niri().continue_to_locking();
     }
 
+    // Dispatch only the requesting client. Running the server loop would also
+    // perform a headless redraw in place of the simulated DRM completion.
+    fn lock_events(f: &mut Fixture) -> &[LockEvent] {
+        f.niri().display_handle.flush_clients().unwrap();
+        let client = f.state.clients.last_mut().unwrap();
+        client.dispatch();
+        &client.state.lock_events
+    }
+
     #[test]
     fn lock_retry_waits_for_all_outputs_and_aborts_on_permanent_failure() {
         let mut f = Fixture::new();
@@ -8668,12 +8711,13 @@ mod lock_tests {
         let second = f.niri_output(2);
         begin_lock(&mut f);
         let niri = f.niri();
-        niri.update_lock_after_redraw(&first, RenderResult::Submitted, false);
-        niri.update_lock_after_redraw(&second, RenderResult::Retry, false);
+        let id = niri.pending_lock_id().unwrap();
+        niri.finish_lock_frame(&first, id, true);
+        niri.update_lock_after_redraw(&second, RenderResult::Retry, true, false);
         assert!(matches!(niri.lock_state, LockState::Locking { .. }));
         assert!(niri.output_state[&second].lock_render_state == LockRenderState::Unlocked);
 
-        niri.update_lock_after_redraw(&second, RenderResult::Skipped, false);
+        niri.update_lock_after_redraw(&second, RenderResult::Skipped, true, false);
         assert!(matches!(niri.lock_state, LockState::Unlocked));
         assert!(niri.output_state[&first].lock_render_state == LockRenderState::Unlocked);
     }
@@ -8687,12 +8731,80 @@ mod lock_tests {
         let second = f.niri_output(2);
         begin_lock(&mut f);
         let niri = f.niri();
-        niri.update_lock_after_redraw(&first, RenderResult::Retry, false);
-        niri.update_lock_after_redraw(&second, RenderResult::Retry, false);
-        niri.update_lock_after_redraw(&first, RenderResult::Skipped, true);
+        niri.update_lock_after_redraw(&first, RenderResult::Retry, true, false);
+        niri.update_lock_after_redraw(&second, RenderResult::Retry, true, false);
+        niri.update_lock_after_redraw(&first, RenderResult::Skipped, true, true);
         assert!(matches!(niri.lock_state, LockState::Locking { .. }));
         niri.remove_output(&second);
         assert!(matches!(niri.lock_state, LockState::Locked(_)));
+    }
+
+    #[test]
+    fn tty_lock_waits_for_the_matching_flip_on_each_output() {
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        f.add_output(2, (100, 100));
+        let first = f.niri_output(1);
+        let second = f.niri_output(2);
+        begin_lock(&mut f);
+        let niri = f.niri();
+        let old = niri.pending_lock_id().unwrap();
+        niri.update_lock_after_redraw(&first, RenderResult::Submitted, true, false);
+        niri.update_lock_after_redraw(&second, RenderResult::Skipped, true, false);
+        assert!(matches!(lock_events(&mut f), [LockEvent::Finished]));
+
+        begin_lock(&mut f);
+        let niri = f.niri();
+        let current = niri.pending_lock_id().unwrap();
+        niri.update_lock_after_redraw(&first, RenderResult::Retry, true, false);
+        for output in [&first, &second] {
+            niri.update_lock_after_redraw(output, RenderResult::Submitted, true, false);
+            assert!(niri.output_state[output].lock_render_state == LockRenderState::Unlocked);
+        }
+        niri.finish_lock_frame(&second, current.clone(), true);
+        // A delayed page flip or queued commit failure from the previous attempt
+        // must neither confirm nor abort the new request.
+        niri.finish_lock_frame(&first, old.clone(), true);
+        niri.finish_lock_frame(&first, old, false);
+        assert_eq!(niri.pending_lock_id().as_ref(), Some(&current));
+        assert!(lock_events(&mut f).is_empty());
+        let niri = f.niri();
+        niri.finish_lock_frame(&first, current.clone(), true);
+        niri.finish_lock_frame(&first, current, false);
+        assert!(matches!(niri.lock_state, LockState::Locked(_)));
+        assert!(matches!(lock_events(&mut f), [LockEvent::Locked]));
+    }
+
+    #[test]
+    fn tty_lock_no_damage_does_not_prove_presentation() {
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        let output = f.niri_output(1);
+        begin_lock(&mut f);
+        let niri = f.niri();
+        niri.update_lock_after_redraw(&output, RenderResult::NoDamage, true, false);
+        assert!(matches!(niri.lock_state, LockState::Unlocked));
+    }
+
+    #[test]
+    fn lock_rechecks_blanking_when_clear_discards_a_flip() {
+        let mut f = Fixture::new();
+        f.add_output(1, (100, 100));
+        let output = f.niri_output(1);
+        begin_lock(&mut f);
+        let state = f.niri_state();
+        let niri = &mut state.niri;
+        niri.update_lock_after_redraw(&output, RenderResult::Submitted, true, false);
+        let out = niri.output_state.get_mut(&output).unwrap();
+        out.redraw_state = RedrawState::WaitingForVBlank {
+            redraw_needed: false,
+        };
+        out.reset_after_clear(&niri.event_loop);
+        assert!(!niri.is_queued(&output));
+        niri.deactivate_monitors(&mut state.backend);
+        assert!(niri.is_queued(&output));
+        state.refresh_and_flush_clients();
+        assert!(matches!(state.niri.lock_state, LockState::Locked(_)));
     }
 
     #[test]

@@ -11,7 +11,8 @@ use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::{
-    ext_session_lock_manager_v1::ExtSessionLockManagerV1, ext_session_lock_v1::ExtSessionLockV1,
+    ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    ext_session_lock_v1::{self, ExtSessionLockV1},
 };
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_output_v1::{self, WpColorManagementOutputV1};
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1};
@@ -88,6 +89,7 @@ pub struct State {
 
     pub compositor: Option<WlCompositor>,
     pub session_lock_manager: Option<ExtSessionLockManagerV1>,
+    pub lock_events: Vec<ext_session_lock_v1::Event>,
     pub xdg_wm_base: Option<XdgWmBase>,
     pub layer_shell: Option<ZwlrLayerShellV1>,
     pub virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1>,
@@ -252,6 +254,7 @@ impl Client {
             outputs: HashMap::new(),
             compositor: None,
             session_lock_manager: None,
+            lock_events: Vec::new(),
             xdg_wm_base: None,
             layer_shell: None,
             virtual_pointer_manager: None,
@@ -1132,8 +1135,20 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
     }
 }
 
+impl Dispatch<ExtSessionLockV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _lock: &ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.lock_events.push(event);
+    }
+}
+
 wayland_client::delegate_noop!(State: ExtSessionLockManagerV1);
-wayland_client::delegate_noop!(State: ignore ExtSessionLockV1);
 wayland_client::delegate_noop!(State: ignore WlSeat);
 wayland_client::delegate_noop!(State: ignore WlPointer);
 wayland_client::delegate_noop!(State: WlRegion);

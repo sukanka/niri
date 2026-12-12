@@ -65,6 +65,7 @@ use smithay::reexports::gbm::Modifier;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{DeviceFd, Transform};
 use smithay::wayland::color::management::{
@@ -163,6 +164,8 @@ type GbmDrmCompositor =
 type GbmFrameError = FrameError<io::Error, GbmConvertError, GbmExportError>;
 
 struct FrameData {
+    // The lock request that produced these pixels, if still awaiting confirmation.
+    lock_id: Option<ObjectId>,
     presentation_feedbacks: OutputPresentationFeedback,
     target_presentation_time: Duration,
     color_description: FrameColor,
@@ -2540,18 +2543,24 @@ impl Tty {
 
         // Only the queued frame can be newly committed here. The frame whose vblank
         // we're processing has already been accepted. Snapshot before Smithay dequeues it.
-        let queued_color = surface.compositor.queued_frame().map(|frame| {
+        let queued = surface.compositor.queued_frame().map(|frame| {
             (
                 surface.compositor.pending_color_state(),
                 frame.user_data.color_key,
+                frame.user_data.lock_id.clone(),
             )
         });
+        let mut lock_result = None;
         match surface.compositor.frame_submitted() {
             Ok(FrameData {
+                lock_id,
                 presentation_feedbacks: mut feedback,
                 target_presentation_time,
                 ..
             }) => {
+                // Only the returned frame has finished scan-out. A newly pending
+                // frame still needs its own flip, even if its commit succeeded here.
+                lock_result = lock_id.map(|id| (id, true));
                 let refresh = match refresh_interval {
                     Some(refresh) => {
                         if output_state.frame_clock.vrr() {
@@ -2588,7 +2597,7 @@ impl Tty {
             }
             Err(FrameError::EmptyFrame) => (),
             Err(err) => {
-                if let Some((attempted, key)) = queued_color {
+                if let Some((attempted, key, lock_id)) = queued {
                     // A queued frame can predate a VRR change, config reload or VT switch.
                     // Do not spend the new link's retry budget on its failure.
                     if key != surface.color_retries.key(surface.compositor.vrr_enabled()) {
@@ -2604,6 +2613,9 @@ impl Tty {
                             output_state.frame_clock.vrr(),
                             &err,
                         );
+                    }
+                    if !surface.color_update_deferred && !surface.retry_vrr() {
+                        lock_result = lock_id.map(|id| (id, false));
                     }
                 }
                 let err: SwapBuffersError = err.into();
@@ -2642,7 +2654,10 @@ impl Tty {
         }
         output_state.last_drm_sequence = Some(meta.sequence);
 
-        if redraw_needed || output_state.unfinished_animations_remain {
+        if surface.compositor.pending_frame().is_some() {
+            // A queued frame submitted behind this flip needs its own vblank.
+            output_state.redraw_state = RedrawState::WaitingForVBlank { redraw_needed };
+        } else if redraw_needed || output_state.unfinished_animations_remain {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()
                 .non_continuous_frame(surface.vblank_frame_name);
@@ -2655,6 +2670,9 @@ impl Tty {
 
         if vrr_changed {
             self.refresh_ipc_outputs(niri);
+        }
+        if let Some((id, presented)) = lock_result {
+            niri.finish_lock_frame(&output, id, presented);
         }
         Some(output)
     }
@@ -3004,6 +3022,7 @@ impl Tty {
             {
                 if surface.retry_vrr() {
                     queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+                    return RenderResult::Retry;
                 }
                 return rv;
             }
@@ -3323,6 +3342,7 @@ impl Tty {
                     // Clients can target the display even when PQ blending skips the gamut clamp.
                     description.mastering_primaries = display_primaries;
                     let data = FrameData {
+                        lock_id: niri.pending_lock_id(),
                         presentation_feedbacks,
                         target_presentation_time,
                         color_key: surface.color_retries.key(drm_compositor.vrr_enabled()),
@@ -3425,7 +3445,7 @@ impl Tty {
         queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
 
         // The timer alone only guarantees frame callbacks, not another submission.
-        if surface.color_update_deferred || surface.hdr_vsif_recovery.in_progress() {
+        if surface.color_update_deferred || surface.retry_vrr() {
             return RenderResult::Retry;
         }
         rv
