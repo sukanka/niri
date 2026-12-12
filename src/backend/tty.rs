@@ -516,6 +516,8 @@ struct FrameRenderStatus {
     // Keep the input selected for this frame across delayed DRM submissions.
     fullscreen_hdr_input: Option<blend::ContentColor>,
     content_hint: Option<niri_ipc::HdrContent>,
+    hdr_requested: bool,
+    dither_active: bool,
     // A fixed-size set avoids allocating diagnostic strings on the render path.
     scanout_failures: [bool; 5],
 }
@@ -555,6 +557,8 @@ impl FrameRenderStatus {
             vrr_enabled: None,
             fullscreen_hdr_input,
             content_hint: None,
+            hdr_requested: false,
+            dither_active: false,
             scanout_failures,
         }
     }
@@ -2634,6 +2638,8 @@ impl Tty {
                     current: current_color_state,
                     fullscreen_hdr_input: last_frame.and_then(|frame| frame.fullscreen_hdr_input),
                     content_hint: last_frame.and_then(|frame| frame.content_hint),
+                    hdr_requested: last_frame.is_some_and(|frame| frame.hdr_requested),
+                    dither_active: last_frame.is_some_and(|frame| frame.dither_active),
                     transition_pending: surface.compositor.queued_frame().is_some()
                         || last_frame.and_then(|frame| frame.vrr_enabled) != Some(vrr)
                         || surface.color_update_deferred
@@ -2779,6 +2785,7 @@ impl Tty {
             dither,
             fullscreen_hdr,
             content_hint,
+            hdr_requested,
         ) = {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
@@ -2868,6 +2875,7 @@ impl Tty {
                 hdr_config.is_some_and(|h| h.dither),
                 fullscreen_hdr,
                 source.hint,
+                blend_hdr,
             )
         };
 
@@ -2909,9 +2917,9 @@ impl Tty {
         // Prepare before building snapshots. Only the staged HDR signal may use
         // linear composition, and a failed FP16 probe must leave the fast path intact.
         let display_primaries = surface.ll_dv_primaries.filter(|_| blend_ll_dv);
-        surface.composition.set_dither_10bit(
-            dither && HDR_TEN_BIT_COLOR_FORMATS.contains(&surface.compositor.format()),
-        );
+        let dither_10bit =
+            dither && HDR_TEN_BIT_COLOR_FORMATS.contains(&surface.compositor.format());
+        surface.composition.set_dither_10bit(dither_10bit);
         let changed = surface.composition.prepare(
             &mut renderer,
             output.current_mode().unwrap().size,
@@ -3173,6 +3181,8 @@ impl Tty {
                         color_key: surface.color_retries.key(drm_compositor.vrr_enabled()),
                         render_status: FrameRenderStatus {
                             content_hint,
+                            hdr_requested,
+                            dither_active: linear && dither_10bit,
                             ..FrameRenderStatus::new(
                                 is_direct_scanout,
                                 &res.states,
@@ -5129,6 +5139,8 @@ struct HdrRenderStatus<'a> {
     current: Option<ConnectorColorState>,
     fullscreen_hdr_input: Option<blend::ContentColor>,
     content_hint: Option<niri_ipc::HdrContent>,
+    hdr_requested: bool,
+    dither_active: bool,
     transition_pending: bool,
     format: Fourcc,
     edid: EdidHdrInfo,
@@ -5170,6 +5182,8 @@ impl HdrRenderStatus<'_> {
             content_hint: self.content_hint,
             linear_blending_requested: requested.map(|hdr| hdr.linear_blending),
             linear_blending_active: pq_frame.map(|f| f.linear_blending),
+            dither_requested: requested.map(|hdr| hdr.dither),
+            dither_active: pq_frame.map(|_| self.dither_active),
             framebuffer_format: self.format.to_string(),
             reference_luminance: description.and_then(|d| d.luminances.map(|(_, _, r)| r)),
             target_peak_luminance: description.and_then(|d| d.mastering_luminance.map(|(_, p)| p)),
@@ -5257,7 +5271,7 @@ impl HdrRenderStatus<'_> {
             .for_content(self.content_hint.unwrap_or_default());
         match (signal, connector_hdr_signal(self.current?)) {
             // SDR is the normal idle state in auto mode.
-            (_, None) if requested.mode == HdrMode::Auto => None,
+            (_, None) if requested.mode == HdrMode::Auto && !self.hdr_requested => None,
             (_, None) if !self.hdr_supported => Some("PQ or DRM HDR properties unavailable"),
             (_, None) | (HdrSignal::Hdr10, Some(OutputHdrSignal::LowLatencyDolbyVision))
                 if self.hdr10_rejected =>
@@ -6739,6 +6753,8 @@ mod tests {
             current: None,
             fullscreen_hdr_input: None,
             content_hint: None,
+            hdr_requested: false,
+            dither_active: false,
             transition_pending: false,
             format: super::Fourcc::Xrgb2101010,
             edid: EdidHdrInfo {
@@ -6801,6 +6817,19 @@ mod tests {
     }
 
     #[test]
+    fn auto_hdr_idle_is_distinct_from_a_rejected_active_request() {
+        let mut status = hdr_render_status();
+        let hdr = niri_config::output::Hdr::default();
+        status.current = Some(Default::default());
+        status.hdr10_rejected = true;
+        assert_eq!(status.fallback_reason(&hdr), None);
+        status.hdr_requested = true;
+        assert_eq!(status.fallback_reason(&hdr), Some("DRM rejected HDR10"));
+        status.transition_pending = true;
+        assert_eq!(status.fallback_reason(&hdr), None);
+    }
+
+    #[test]
     fn render_status_keeps_committed_pq_blending_and_link_across_config_changes() {
         use niri_config::output::{Hdr, HdrSignal};
 
@@ -6847,9 +6876,17 @@ mod tests {
         assert_eq!(details.linear_blending_requested, None);
         assert_eq!(details.linear_blending_active, Some(true));
 
+        status.dither_active = true;
+        let details = status.to_ipc(Some(&hdr), Some(frame));
+        assert_eq!(details.dither_requested, Some(false));
+        assert_eq!(details.dither_active, Some(true));
         hdr.linear_blending = true;
+        hdr.dither = true;
+        status.dither_active = false;
         frame.linear_blending = false;
         let details = status.to_ipc(Some(&hdr), Some(frame));
+        assert_eq!(details.dither_requested, Some(true));
+        assert_eq!(details.dither_active, Some(false));
         assert_eq!(details.linear_blending_requested, Some(true));
         assert_eq!(details.linear_blending_active, Some(false));
         assert_eq!(details.fallback_reason, None);

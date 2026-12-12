@@ -187,6 +187,9 @@ class MpvTests(unittest.TestCase):
                 "hdr_details": {
                     "target_peak_luminance": 578,
                     "reference_luminance": 300,
+                    "dither_requested": True,
+                    "dither_active": False,
+                    "content_hint": "dolby-vision",
                     "dolby_vision_gamut_advertised": True,
                     "fullscreen_hdr_input": {
                         "transfer": "PQ",
@@ -237,6 +240,8 @@ class MpvTests(unittest.TestCase):
         self.assertIn("RGB + BT.2020 + PQ target is compatible", text)
         self.assertIn("do not prove RPU/EL processing or DV on the wire", text)
         self.assertIn("committed signal=ll-dv", text)
+        self.assertIn("Fullscreen player hint=dolby-vision", text)
+        self.assertIn("PQ10 dither requested=True active=False", text)
         self.assertIn("DV target gamut advertised=True", text)
         self.assertIn("Output reference=300 peak=578", text)
         self.assertIn(

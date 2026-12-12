@@ -682,6 +682,15 @@ fn format_render_status(output: &OutputRenderStatus) -> String {
             )
             .unwrap();
         }
+        if details.dither_requested.is_some() || details.dither_active.is_some() {
+            writeln!(
+                text,
+                "  PQ10 dithering requested: {}, active: {}",
+                yes_no_unknown(details.dither_requested),
+                yes_no_unknown(details.dither_active)
+            )
+            .unwrap();
+        }
         writeln!(
             text,
             "  Composition framebuffer format: {}",
@@ -1121,6 +1130,8 @@ mod tests {
                 content_hint: Some(niri_ipc::HdrContent::DolbyVision),
                 linear_blending_requested: Some(true),
                 linear_blending_active: Some(false),
+                dither_requested: Some(true),
+                dither_active: Some(false),
                 framebuffer_format: "Xrgb2101010".to_owned(),
                 reference_luminance: Some(203),
                 target_peak_luminance: Some(1000),
@@ -1160,6 +1171,7 @@ mod tests {
           Fullscreen player hint on last submitted frame: Dolby Vision
           GPU linear blending requested: yes
           GPU linear blending active on last submitted frame: no
+          PQ10 dithering requested: yes, active: no
           Composition framebuffer format: Xrgb2101010
           Reference luminance: 203 cd/m²
           Target peak luminance: 1000 cd/m²

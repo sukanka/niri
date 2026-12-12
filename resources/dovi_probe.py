@@ -290,6 +290,13 @@ def report_status(outputs, mpv=None):
         )
         print(f"  DRM committed signal={field(output, 'hdr_signal')}")
         print(f"  Config requested signal={field(details, 'requested_signal')}")
+        if "content_hint" in details:
+            print(f"  Fullscreen player hint={field(details, 'content_hint')}")
+        if "dither_requested" in details or "dither_active" in details:
+            print(
+                f"  PQ10 dither requested={field(details, 'dither_requested')} "
+                f"active={field(details, 'dither_active')}"
+            )
         if "dolby_vision_gamut_advertised" in details:
             print(
                 f"  DV target gamut advertised={field(details, 'dolby_vision_gamut_advertised')}"

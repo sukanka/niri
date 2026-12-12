@@ -1440,6 +1440,12 @@ pub struct OutputHdrDetails {
     /// Only available for PQ frames. A value of `false` alone cannot diagnose GPU support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_blending_active: Option<bool>,
+    /// Whether the HDR configuration requests final 10-bit PQ dithering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dither_requested: Option<bool>,
+    /// Whether the last successfully submitted PQ frame used ordered dithering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dither_active: Option<bool>,
     /// Format of the compositor's framebuffer, independent of direct scanout and HDMI encoding.
     pub framebuffer_format: String,
     /// Reference white for SDR content in the last submitted frame if it was PQ, in cd/m².
@@ -2530,6 +2536,8 @@ mod tests {
         );
         assert_eq!(details.linear_blending_requested, None);
         assert_eq!(details.linear_blending_active, None);
+        assert_eq!(details.dither_requested, None);
+        assert_eq!(details.dither_active, None);
         assert_eq!(details.hdmi_link_mode, None);
         assert_eq!(details.hdmi_link_fallback_reason, None);
         assert_eq!(details.fullscreen_hdr_input, None);
