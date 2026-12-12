@@ -487,12 +487,24 @@ struct FrameRenderStatus {
     direct_scanout: bool,
     presentation_mode: Option<PresentationMode>,
     vrr_enabled: Option<bool>,
+    // Keep the input selected for this frame across delayed DRM submissions.
+    fullscreen_hdr_input: Option<blend::ContentColor>,
     // A fixed-size set avoids allocating diagnostic strings on the render path.
     scanout_failures: [bool; 5],
 }
 
 impl FrameRenderStatus {
-    fn new(direct_scanout: bool, states: &RenderElementStates) -> Self {
+    fn new(
+        direct_scanout: bool,
+        states: &RenderElementStates,
+        fullscreen_hdr: Option<(Id, ImageDescription)>,
+    ) -> Self {
+        // An overlay or screenshot UI can hide the window used to select the HDR signal.
+        let fullscreen_hdr_input = fullscreen_hdr.and_then(|(id, desc)| {
+            states
+                .element_was_presented(id)
+                .then(|| blend::ContentColor::from_description(Some(desc)))
+        });
         let mut scanout_failures = [false; 5];
         for state in states.states.values() {
             if let RenderElementPresentationState::Rendering {
@@ -513,6 +525,7 @@ impl FrameRenderStatus {
             direct_scanout,
             presentation_mode: None,
             vrr_enabled: None,
+            fullscreen_hdr_input,
             scanout_failures,
         }
     }
@@ -2569,6 +2582,7 @@ impl Tty {
                     .and_then(|o| o.hdr.as_ref());
                 HdrRenderStatus {
                     current: current_color_state,
+                    fullscreen_hdr_input: last_frame.and_then(|frame| frame.fullscreen_hdr_input),
                     transition_pending: surface.compositor.queued_frame().is_some()
                         || surface.color_update_deferred
                         || surface.retry_color_restore
@@ -2710,6 +2724,7 @@ impl Tty {
             edid_hdr,
             peak_override,
             linear_requested,
+            fullscreen_hdr,
         ) = {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
@@ -2736,10 +2751,10 @@ impl Tty {
                 .unwrap_or(DEFAULT_REFERENCE_LUMINANCE);
             drop(config);
 
-            let hdr_desc = hdr_allowed
-                .then(|| niri.output_hdr_image_description(output))
+            let fullscreen_hdr = hdr_allowed
+                .then(|| niri.output_hdr_surface(output))
                 .flatten();
-            let blend_hdr = hdr_allowed && (always_on || hdr_desc.is_some());
+            let blend_hdr = hdr_allowed && (always_on || fullscreen_hdr.is_some());
 
             let hdr_metadata = if blend_hdr {
                 // The HDR metadata stays fixed for as long as the output stays in HDR. Any change
@@ -2758,9 +2773,9 @@ impl Tty {
                         metadata
                     }
                     _ if always_on => display_hdr_metadata(&hdr10_edid),
-                    _ => hdr_desc
+                    _ => fullscreen_hdr
                         .as_ref()
-                        .map(|desc| build_hdr_metadata(desc, &hdr10_edid))
+                        .map(|(_, desc)| build_hdr_metadata(desc, &hdr10_edid))
                         .unwrap_or_else(|| display_hdr_metadata(&hdr10_edid)),
                 };
                 Some(hdr_metadata)
@@ -2792,6 +2807,7 @@ impl Tty {
                     .for_frame(staged, surface.dolby_vision, peak),
                 peak,
                 hdr_config.is_some_and(|h| h.linear_blending),
+                fullscreen_hdr,
             )
         };
 
@@ -3087,7 +3103,11 @@ impl Tty {
                     let data = FrameData {
                         presentation_feedbacks,
                         target_presentation_time,
-                        render_status: FrameRenderStatus::new(is_direct_scanout, &res.states),
+                        render_status: FrameRenderStatus::new(
+                            is_direct_scanout,
+                            &res.states,
+                            fullscreen_hdr.filter(|_| blend_hdr && !niri.is_locked()),
+                        ),
                         color_description: FrameColor {
                             description,
                             signal: blend_hdr.then_some(if blend_ll_dv {
@@ -4894,6 +4914,7 @@ fn connector_hdr_signal(state: ConnectorColorState) -> Option<niri_ipc::OutputHd
 /// Inputs to render-status that can be inspected without a DRM device.
 struct HdrRenderStatus<'a> {
     current: Option<ConnectorColorState>,
+    fullscreen_hdr_input: Option<blend::ContentColor>,
     transition_pending: bool,
     format: Fourcc,
     edid: EdidHdrInfo,
@@ -4938,6 +4959,10 @@ impl HdrRenderStatus<'_> {
                 .map(|dv| dv.target_max_luminance)
                 .filter(|p| (1.0..=10_000.0).contains(p))
                 .map(|p| p.round() as u32),
+            dolby_vision_gamut_advertised: ll_dv
+                .and(description)
+                .map(|d| d.mastering_primaries.is_some()),
+            fullscreen_hdr_input: description.and_then(|d| self.fullscreen_input(d)),
             hdmi_link_mode: ll_dv.map(|state| match state.hdmi_link {
                 Some(_) => niri_ipc::OutputHdmiLinkMode::Explicit,
                 None => niri_ipc::OutputHdmiLinkMode::Automatic,
@@ -4959,6 +4984,45 @@ impl HdrRenderStatus<'_> {
                 .and_then(|hdr| self.fallback_reason(hdr))
                 .map(str::to_owned),
         }
+    }
+
+    fn fullscreen_input(&self, output: ImageDescription) -> Option<niri_ipc::FullscreenHdrInput> {
+        use blend::{ContentColor, ContentGamut, HdrPeak};
+
+        let input = self.fullscreen_hdr_input?;
+        let (transfer, gamut, reference_luminance, peak) = match input {
+            ContentColor::HdrPq {
+                gamut,
+                ref_lum,
+                peak,
+            } => ("PQ", gamut, ref_lum, Some(peak)),
+            ContentColor::Hlg {
+                gamut,
+                ref_lum,
+                peak,
+                ..
+            } => ("HLG", gamut, ref_lum, Some(peak)),
+            ContentColor::Linear { gamut, ref_lum, .. } => {
+                ("extended linear", gamut, ref_lum, None)
+            }
+            ContentColor::Sdr { .. } => return None,
+        };
+        let primaries = match gamut {
+            ContentGamut::Bt2020 => "BT.2020",
+            ContentGamut::Srgb => "sRGB",
+            ContentGamut::Custom(_) => "custom",
+        };
+        Some(niri_ipc::FullscreenHdrInput {
+            transfer: transfer.to_owned(),
+            primaries: primaries.to_owned(),
+            reference_luminance,
+            peak_luminance: match peak {
+                Some(HdrPeak::Known(value)) => Some(value),
+                _ => None,
+            },
+            tone_mapping: input
+                .needs_hdr_tone_mapping(output.luminances?.2, output.mastering_luminance?.1),
+        })
     }
 
     fn fallback_reason(&self, requested: &niri_config::output::Hdr) -> Option<&'static str> {
@@ -5090,8 +5154,10 @@ fn link_failure_reason(link: HdmiLink, stage: &str, err: &GbmFrameError) -> Stri
         FrameError::DrmError(DrmError::UnknownProperty { name, .. }) => {
             format!("{request} unavailable ({name} property or value missing)")
         }
-        FrameError::DrmError(DrmError::Access(access)) => {
-            format!("{request} failed during {stage} ({})", access.source)
+        // The frame submission path also performs a final atomic test before the flip.
+        FrameError::DrmError(DrmError::Access(access)) => format!("{request} failed ({access})"),
+        FrameError::DrmError(DrmError::TestFailed(_)) => {
+            format!("{request} failed DRM atomic test")
         }
         _ => format!("{request} failed during {stage}"),
     }
@@ -6245,6 +6311,7 @@ mod tests {
     fn hdr_render_status() -> super::HdrRenderStatus<'static> {
         super::HdrRenderStatus {
             current: None,
+            fullscreen_hdr_input: None,
             transition_pending: false,
             format: super::Fourcc::Xrgb2101010,
             edid: EdidHdrInfo {
@@ -6362,6 +6429,84 @@ mod tests {
     }
 
     #[test]
+    fn render_status_separates_fullscreen_input_from_the_ll_dv_target() {
+        use niri_config::output::HdrSignal;
+
+        use super::blend::{ContentColor, ContentGamut, HdrPeak};
+
+        let mut status = hdr_render_status();
+        let signal = HdrSignal::LowLatencyDolbyVision;
+        let mut frame = super::FrameColor {
+            description: ImageDescription {
+                transfer: super::CmTransferFunction::St2084Pq,
+                luminances: Some((0, 10_000, 300)),
+                mastering_luminance: Some((6, 578)),
+                mastering_primaries: Some(crate::render_helpers::linear::tests::dv_target()),
+                ..ImageDescription::SRGB
+            },
+            signal: Some(signal),
+            peak_override: None,
+            linear_blending: false,
+        };
+        let pq = |peak| ContentColor::HdrPq {
+            gamut: ContentGamut::Bt2020,
+            ref_lum: 203,
+            peak,
+        };
+        status.fullscreen_hdr_input = Some(pq(HdrPeak::Known(391)));
+        assert_eq!(status.to_ipc(None, Some(frame)).fullscreen_hdr_input, None);
+        status.current = Some(hdr_connector_color_state(
+            Some(display_hdr_metadata(&status.edid)),
+            signal,
+            None,
+            Some(12),
+        ));
+        let details = status.to_ipc(None, Some(frame));
+        assert_eq!(details.dolby_vision_gamut_advertised, Some(true));
+        assert_eq!(details.linear_blending_active, Some(false));
+        assert_eq!(details.target_peak_luminance, Some(578));
+        // mpv target mode expresses the 578-nit target at a 203-nit input white.
+        let input = details.fullscreen_hdr_input.unwrap();
+        assert_eq!(input.transfer, "PQ");
+        assert_eq!(input.primaries, "BT.2020");
+        assert_eq!(input.reference_luminance, 203);
+        assert_eq!(input.peak_luminance, Some(391));
+        assert!(!input.tone_mapping);
+
+        status.fullscreen_hdr_input = Some(pq(HdrPeak::Known(1000)));
+        let input = status
+            .to_ipc(None, Some(frame))
+            .fullscreen_hdr_input
+            .unwrap();
+        assert!(input.tone_mapping);
+        status.fullscreen_hdr_input = Some(pq(HdrPeak::Unspecified(10_000)));
+        let input = status
+            .to_ipc(None, Some(frame))
+            .fullscreen_hdr_input
+            .unwrap();
+        assert_eq!(input.peak_luminance, None);
+        assert!(!input.tone_mapping);
+
+        status.fullscreen_hdr_input = None;
+        frame.description.mastering_primaries = None;
+        let details = status.to_ipc(None, Some(frame));
+        assert_eq!(details.dolby_vision_gamut_advertised, Some(false));
+        assert_eq!(details.fullscreen_hdr_input, None);
+        status.current = Some(hdr_connector_color_state(
+            Some(display_hdr_metadata(&status.edid)),
+            HdrSignal::Hdr10,
+            None,
+            None,
+        ));
+        assert_eq!(
+            status
+                .to_ipc(None, Some(frame))
+                .dolby_vision_gamut_advertised,
+            None
+        );
+    }
+
+    #[test]
     fn render_status_automatic_ll_dv_never_infers_format_or_depth() {
         use niri_config::output::{Hdr, HdrSignal};
         use niri_ipc::OutputHdmiLinkMode;
@@ -6413,6 +6558,14 @@ mod tests {
         assert_eq!(
             super::link_failure_reason(link, "DRM color test", &missing),
             "RGB 4:4:4 12 bpc unavailable (NV_CONNECTOR_OUTPUT_BPC property or value missing)"
+        );
+        let crtc = smithay::reexports::drm::control::crtc::Handle::from(
+            std::num::NonZeroU32::new(1).unwrap(),
+        );
+        let test = super::GbmFrameError::DrmError(DrmError::TestFailed(crtc));
+        assert_eq!(
+            super::link_failure_reason(link, "DRM frame commit", &test),
+            "RGB 4:4:4 12 bpc failed DRM atomic test"
         );
         let error = super::GbmFrameError::DrmError(DrmError::NoPlane);
         assert_eq!(
@@ -6486,12 +6639,48 @@ mod tests {
     }
 
     #[test]
+    fn render_status_excludes_hidden_fullscreen_hdr_surfaces() {
+        use smithay::backend::renderer::element::{
+            Id, RenderElementPresentationState, RenderElementState, RenderElementStates,
+        };
+
+        let id = Id::new();
+        let desc = ImageDescription {
+            transfer: super::CmTransferFunction::St2084Pq,
+            ..ImageDescription::SRGB
+        };
+        let input = |states: &RenderElementStates| {
+            FrameRenderStatus::new(false, states, Some((id.clone(), desc))).fullscreen_hdr_input
+        };
+        let mut states = RenderElementStates::default();
+        assert_eq!(input(&states), None);
+        for (presentation_state, visible) in [
+            (RenderElementPresentationState::Skipped, false),
+            (
+                RenderElementPresentationState::Rendering { reason: None },
+                true,
+            ),
+            (RenderElementPresentationState::ZeroCopy, true),
+        ] {
+            states.states.insert(
+                id.clone(),
+                RenderElementState {
+                    visible_area: if visible { 100 } else { 0 },
+                    presentation_state,
+                    needs_capture: false,
+                },
+            );
+            assert_eq!(input(&states).is_some(), visible);
+        }
+    }
+
+    #[test]
     fn render_status_preserves_unknown_and_actual_presentation_modes() {
         use niri_ipc::OutputPresentationMode;
         use smithay::backend::renderer::element::RenderElementStates;
         use smithay::backend::renderer::PresentationMode;
 
-        let mut status = FrameRenderStatus::new(true, &RenderElementStates::default());
+        let mut status = FrameRenderStatus::new(true, &RenderElementStates::default(), None);
         assert!(status.to_ipc().direct_scanout);
         assert_eq!(status.to_ipc().presentation_mode, None);
 
@@ -6530,7 +6719,7 @@ mod tests {
                 },
             );
         }
-        let status = FrameRenderStatus::new(false, &states).to_ipc();
+        let status = FrameRenderStatus::new(false, &states, None).to_ipc();
         assert!(!status.direct_scanout);
         assert_eq!(
             status.scanout_failures,

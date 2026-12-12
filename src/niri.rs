@@ -2648,6 +2648,10 @@ impl Niri {
     /// presents Vulkan content on a subsurface of the toplevel and attaches the HDR image
     /// description there.
     pub fn output_hdr_image_description(&self, output: &Output) -> Option<ImageDescription> {
+        self.output_hdr_surface(output).map(|(_, desc)| desc)
+    }
+
+    pub(crate) fn output_hdr_surface(&self, output: &Output) -> Option<(Id, ImageDescription)> {
         let window = self.layout.monitor_for_output(output)?.active_window()?;
         if !window.sizing_mode().is_fullscreen() {
             return None;
@@ -8297,7 +8301,7 @@ impl ClientData for ClientState {
 /// Clients differ in where they attach the description: mpv attaches it to the toplevel surface
 /// itself, while winewayland (Proton) presents Vulkan content on a subsurface and attaches it
 /// there.
-fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription> {
+fn surface_tree_hdr_description(surface: &WlSurface) -> Option<(Id, ImageDescription)> {
     // A detached subsurface can retain both its description and buffered children.
     // Use the traversal's states directly to avoid re-entering Smithay's surface locks.
     let mapped = |states: &SurfaceData| {
@@ -8309,12 +8313,12 @@ fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription>
                 data.buffer().is_some() && data.view().is_some()
             })
     };
-    let found = Cell::new(None);
+    let found = RefCell::new(None);
     with_surface_tree_downward(
         surface,
         (),
         |_, states, _| {
-            if found.get().is_some() {
+            if found.borrow().is_some() {
                 TraversalAction::Break
             } else if mapped(states) {
                 TraversalAction::DoChildren(())
@@ -8322,7 +8326,7 @@ fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription>
                 TraversalAction::SkipChildren
             }
         },
-        |_, states, _| {
+        |surface, states, _| {
             // The processor visits surfaces in stacking order, including the surface
             // itself when its children were skipped.
             let desc = states
@@ -8342,13 +8346,13 @@ fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription>
                     )
             }) {
                 if mapped(states) {
-                    found.set(Some(desc));
+                    found.replace(Some((Id::from_wayland_resource(surface), desc)));
                 }
             }
         },
-        |_, _, _| found.get().is_none(),
+        |_, _, _| found.borrow().is_none(),
     );
-    found.get()
+    found.into_inner()
 }
 
 fn scale_relocate_crop<E: Element>(

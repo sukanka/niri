@@ -688,6 +688,32 @@ fn format_render_status(output: &OutputRenderStatus) -> String {
                 writeln!(text, "  {label} luminance: {value} cd/m²").unwrap();
             }
         }
+        if let Some(advertised) = details.dolby_vision_gamut_advertised {
+            writeln!(
+                text,
+                "  Dolby Vision target gamut advertised: {}",
+                yes_no_unknown(Some(advertised))
+            )
+            .unwrap();
+        }
+        if let Some(input) = &details.fullscreen_hdr_input {
+            write!(
+                text,
+                "  Fullscreen Wayland HDR input: {} {}, reference {} cd/m²",
+                input.primaries, input.transfer, input.reference_luminance
+            )
+            .unwrap();
+            if let Some(peak) = input.peak_luminance {
+                write!(text, ", peak {peak} cd/m²").unwrap();
+            }
+            writeln!(text).unwrap();
+            writeln!(
+                text,
+                "  Compositor tone mapping for this input: {}",
+                yes_no_unknown(Some(input.tone_mapping))
+            )
+            .unwrap();
+        }
         let automatic = details.hdmi_link_mode == Some(niri_ipc::OutputHdmiLinkMode::Automatic);
         if automatic
             || details.hdmi_requested_format.is_some()
@@ -1077,6 +1103,14 @@ mod tests {
                 target_peak_luminance: Some(1000),
                 edid_peak_luminance: Some(800),
                 dolby_vision_peak_luminance: Some(1200),
+                dolby_vision_gamut_advertised: Some(true),
+                fullscreen_hdr_input: Some(niri_ipc::FullscreenHdrInput {
+                    transfer: "PQ".to_owned(),
+                    primaries: "BT.2020".to_owned(),
+                    reference_luminance: 203,
+                    peak_luminance: Some(1000),
+                    tone_mapping: false,
+                }),
                 hdmi_link_mode: Some(niri_ipc::OutputHdmiLinkMode::Explicit),
                 hdmi_link_fallback_reason: None,
                 hdmi_requested_bpc: Some(12),
@@ -1106,6 +1140,9 @@ mod tests {
           Target peak luminance: 1000 cd/m²
           EDID peak luminance: 800 cd/m²
           Dolby Vision EDID peak luminance: 1200 cd/m²
+          Dolby Vision target gamut advertised: yes
+          Fullscreen Wayland HDR input: BT.2020 PQ, reference 203 cd/m², peak 1000 cd/m²
+          Compositor tone mapping for this input: no
           Committed HDMI request: RGB 4:4:4 12 bpc
           Physical HDMI signal, format and bit depth: unknown
           Last submitted DRM frame:

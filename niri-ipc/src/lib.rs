@@ -1373,6 +1373,23 @@ pub enum OutputHdmiLinkMode {
     Automatic,
 }
 
+/// Color description of the mapped HDR surface selected in the active fullscreen window.
+/// This describes client pixels, which can already include player-side processing.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct FullscreenHdrInput {
+    /// Transfer function used by the compositor (`PQ`, `HLG` or `extended linear`).
+    pub transfer: String,
+    /// Container primaries (`BT.2020`, `sRGB` or `custom`).
+    pub primaries: String,
+    /// Input reference white in cd/m².
+    pub reference_luminance: u32,
+    /// Input peak used for tone mapping, before reference-white scaling, in cd/m².
+    pub peak_luminance: Option<u32>,
+    /// Whether the compositor's HDR blend transform calls for tone mapping this input.
+    pub tone_mapping: bool,
+}
+
 /// HDR configuration, composition and display diagnostics for one output.
 ///
 /// GPU blending and framebuffer precision describe composition. The HDMI request
@@ -1402,6 +1419,13 @@ pub struct OutputHdrDetails {
     pub edid_peak_luminance: Option<u32>,
     /// Peak luminance advertised in the Dolby Vision EDID block, in cd/m².
     pub dolby_vision_peak_luminance: Option<u32>,
+    /// Whether the committed LLDV output advertises validated Dolby Vision target primaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dolby_vision_gamut_advertised: Option<bool>,
+    /// Fullscreen HDR input selected for the last submitted PQ frame, if available.
+    /// An always-on HDR output may have no such input. This cannot identify a video codec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullscreen_hdr_input: Option<FullscreenHdrInput>,
     /// HDMI link mode, reported only for committed LLDV. Older replies omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdmi_link_mode: Option<OutputHdmiLinkMode>,
@@ -2444,6 +2468,8 @@ mod tests {
         assert_eq!(details.linear_blending_active, None);
         assert_eq!(details.hdmi_link_mode, None);
         assert_eq!(details.hdmi_link_fallback_reason, None);
+        assert_eq!(details.fullscreen_hdr_input, None);
+        assert_eq!(details.dolby_vision_gamut_advertised, None);
         assert_eq!(serde_json::to_value(status).unwrap(), wire);
     }
 
@@ -2480,6 +2506,29 @@ mod tests {
                 reason.map(serde_json::Value::from).as_ref()
             );
         }
+    }
+
+    #[test]
+    fn render_status_fullscreen_hdr_input_roundtrip() {
+        let wire = serde_json::json!({
+            "framebuffer_format": "AB30",
+            "dolby_vision_gamut_advertised": true,
+            "linear_blending_active": false,
+            "fullscreen_hdr_input": {
+                "transfer": "PQ",
+                "primaries": "BT.2020",
+                "reference_luminance": 203,
+                "peak_luminance": 391,
+                "tone_mapping": false,
+            },
+        });
+        let details: OutputHdrDetails = serde_json::from_value(wire.clone()).unwrap();
+        let encoded = serde_json::to_value(details).unwrap();
+        assert_eq!(
+            encoded["fullscreen_hdr_input"],
+            wire["fullscreen_hdr_input"]
+        );
+        assert_eq!(encoded["dolby_vision_gamut_advertised"], true);
     }
 
     #[test]

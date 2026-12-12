@@ -257,6 +257,12 @@ impl Default for ContentColor {
 }
 
 impl ContentColor {
+    /// Use the same reference-white scaling, metadata rules and tolerances as a PQ draw.
+    pub(crate) fn needs_hdr_tone_mapping(self, reference: u32, peak: u32) -> bool {
+        let output = FrameColor::output(Some((reference.into(), peak.into())), false);
+        FrameBlendState::params(output, self).tonemap > 0.5
+    }
+
     /// The content color of a surface with the given committed image description.
     pub fn from_description(desc: Option<ImageDescription>) -> Self {
         let Some(desc) = desc else {
